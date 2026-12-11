@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -648,6 +649,7 @@ func populateBYOMCatalog(
 	allocSlot func() string,
 	modelsMap map[string]any,
 	groupedMap map[string]any,
+	checkpointerTemplate map[string]any,
 ) catalogEmitResult {
 	plans := planBYOMCatalogModels(cfg, useGrouped, occupiedKeys)
 	index := router.NewModelIndex(cfg)
@@ -681,7 +683,7 @@ func populateBYOMCatalog(
 				}
 				variantKey := baseKey + "-" + lvl.suffix
 				if modelsMap != nil {
-					modelsMap[variantKey] = buildCatalogModelEntry(slot, modelURL, m, cfg, fmt.Sprintf("%s (%s)", displayName, lvl.display), lvl.levelNum)
+					modelsMap[variantKey] = buildCatalogModelEntry(slot, modelURL, m, cfg, fmt.Sprintf("%s (%s)", displayName, lvl.display), lvl.levelNum, checkpointerTemplate)
 				}
 				idx := len(variantKeys)
 				variantKeys = append(variantKeys, variantKey)
@@ -736,7 +738,7 @@ func populateBYOMCatalog(
 				continue
 			}
 			if modelsMap != nil {
-				modelsMap[baseKey] = buildCatalogModelEntry(slot, modelURL, m, cfg, displayName, thinkingLevelNumForSuffix(defSuffix))
+				modelsMap[baseKey] = buildCatalogModelEntry(slot, modelURL, m, cfg, displayName, thinkingLevelNumForSuffix(defSuffix), checkpointerTemplate)
 			}
 			res.addedKeys = append(res.addedKeys, baseKey)
 			res.emittedPlans = append(res.emittedPlans, planned)
@@ -762,9 +764,10 @@ func injectOrdinaryBYOMCatalog(doc map[string]any, cfg config.Config) catalogSna
 	removeFromAgentModelSorts(doc, ownedKeys)
 	occupiedKeys := remainingCatalogKeys(modelsMap, groupedMap)
 	usedSlots := collectUsedCatalogSlots(modelsMap)
+	checkpointerTemplate := extractUpstreamCheckpointerTemplate(doc, modelsMap)
 
 	allocSlot := newCatalogSlotAllocatorFromUsed(usedSlots)
-	res := populateBYOMCatalog(cfg, useGrouped, occupiedKeys, allocSlot, modelsMap, groupedMap)
+	res := populateBYOMCatalog(cfg, useGrouped, occupiedKeys, allocSlot, modelsMap, groupedMap, checkpointerTemplate)
 
 	// Opt-in: inject Antigravity's tier-gated "Orchestrator" mode selector so
 	// accounts whose catalog lacks it (e.g., free tiers) can use the feature.
@@ -778,7 +781,7 @@ func injectOrdinaryBYOMCatalog(doc map[string]any, cfg config.Config) catalogSna
 				defSuffix := resolveFlatThinkingSuffix(orch.model, orch.levels)
 				if modelURL, safe := catalogModelURL(res.index, cfg, orch.provider.ID, orch.wireID, orch.model, defSuffix); safe {
 					if slot := allocSlot(); slot != "" {
-						entry := buildCatalogModelEntry(slot, modelURL, orch.model, cfg, "Orchestrator", thinkingLevelNumForSuffix(defSuffix))
+						entry := buildCatalogModelEntry(slot, modelURL, orch.model, cfg, "Orchestrator", thinkingLevelNumForSuffix(defSuffix), checkpointerTemplate)
 						entry["recommended"] = false
 						modelsMap[placeholderKey] = entry
 						res.addedKeys = append(res.addedKeys, placeholderKey)
@@ -1035,7 +1038,7 @@ func enabledBYOMKeysForRole(cfg config.Config, role string) []string {
 
 func enabledBYOMKeysForRoleWithSnapshot(cfg config.Config, role string, snap catalogSnapshot) []string {
 	allocSlot := newCatalogSlotAllocatorFromUsed(snap.usedSlots)
-	res := populateBYOMCatalog(cfg, snap.useGrouped, snap.occupiedKeys, allocSlot, nil, nil)
+	res := populateBYOMCatalog(cfg, snap.useGrouped, snap.occupiedKeys, allocSlot, nil, nil, nil)
 	return roleKeysFromPlans(res.emittedPlans, role)
 }
 
@@ -1099,7 +1102,7 @@ func injectOrchestratorRolesFlagList(flags []any, cfg config.Config) []any {
 
 func injectOrchestratorRolesFlagListWithSnapshot(flags []any, cfg config.Config, snap catalogSnapshot) []any {
 	allocSlot := newCatalogSlotAllocatorFromUsed(snap.usedSlots)
-	emitted := populateBYOMCatalog(cfg, snap.useGrouped, snap.occupiedKeys, allocSlot, nil, nil)
+	emitted := populateBYOMCatalog(cfg, snap.useGrouped, snap.occupiedKeys, allocSlot, nil, nil, nil)
 	orchKeys := roleKeysFromPlans(emitted.emittedPlans, "orchestrator")
 	execKeys := roleKeysFromPlans(emitted.emittedPlans, "executor")
 	var extraOrch []string
@@ -1261,7 +1264,7 @@ func byomDefaultThinkingLevelNum(m config.ModelConfig) int {
 	return thinkingLevelNumForSuffix(resolveFlatThinkingSuffix(m, pickDisplayThinkingLevels(m)))
 }
 
-func buildCatalogModelEntry(slot string, modelURL string, m config.ModelConfig, cfg config.Config, displayName string, thinkingLevel int) map[string]any {
+func buildCatalogModelEntry(slot string, modelURL string, m config.ModelConfig, cfg config.Config, displayName string, thinkingLevel int, checkpointerTemplate map[string]any) map[string]any {
 	supportsImg := m.SupportsMedia("image") || cfg.Routing.MultimodalAutoRoute
 	supportsVid := m.SupportsMedia("video") || cfg.Routing.MultimodalAutoRoute
 
@@ -1314,7 +1317,185 @@ func buildCatalogModelEntry(slot string, modelURL string, m config.ModelConfig, 
 	if m.Reasoning {
 		entry["thinkingLevel"] = thinkingLevel
 	}
+	if exps := buildCatalogModelExperiments(slot, maxTok, maxOut, checkpointerTemplate); exps != nil {
+		entry["modelExperiments"] = exps
+	}
 	return entry
+}
+
+const (
+	cascadeCheckpointerExperimentKey = "CASCADE_USE_EXPERIMENT_CHECKPOINTER"
+	cascadeCheckpointerSameModel     = "CHECKPOINT_STRATEGY_SAME_MODEL"
+)
+
+func extractUpstreamCheckpointerTemplate(doc, modelsMap map[string]any) map[string]any {
+	modelKeys := make([]string, 0, len(modelsMap))
+	for key := range modelsMap {
+		modelKeys = append(modelKeys, key)
+	}
+	sort.Strings(modelKeys)
+	for _, key := range modelKeys {
+		entry, ok := modelsMap[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		me, ok := entry["modelExperiments"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if tpl := parseUpstreamCheckpointerExperiment(me); tpl != nil {
+			return tpl
+		}
+	}
+
+	shared, ok := doc["sharedModelExperiments"].(map[string]any)
+	if !ok || len(shared) == 0 {
+		return nil
+	}
+	sharedKeys := make([]string, 0, len(shared))
+	for key := range shared {
+		sharedKeys = append(sharedKeys, key)
+	}
+	sort.Strings(sharedKeys)
+	for _, key := range sharedKeys {
+		me, ok := shared[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		if tpl := parseUpstreamCheckpointerExperiment(me); tpl != nil {
+			return tpl
+		}
+	}
+	return nil
+}
+
+func parseUpstreamCheckpointerExperiment(modelExperiments map[string]any) map[string]any {
+	exps, ok := modelExperiments["experiments"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	cp, ok := exps[cascadeCheckpointerExperimentKey].(map[string]any)
+	if !ok {
+		return nil
+	}
+	raw, ok := cp["stringValue"].(string)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil || len(parsed) == 0 {
+		return nil
+	}
+	enabled, _ := parsed["enabled"].(bool)
+	if !enabled {
+		return nil
+	}
+	if strategy, _ := parsed["strategy"].(string); strategy != "" && strategy != cascadeCheckpointerSameModel {
+		return nil
+	}
+	return parsed
+}
+
+func defaultCatalogCheckpointerTemplate() map[string]any {
+	return map[string]any{
+		"strategy":                       cascadeCheckpointerSameModel,
+		"max_token_limit":                "200000",
+		"token_threshold":                "50000",
+		"max_overhead_ratio":             "0.15",
+		"enabled":                        true,
+		"max_output_tokens":              "32768",
+		"use_last_planner_model":         true,
+		"is_sync":                        true,
+		"max_user_requests":              10,
+		"include_last_user_message":      true,
+		"include_conversation_log":       false,
+		"include_running_task_snapshots": true,
+		"include_subagent_snapshots":     true,
+		"include_artifact_snapshots":     true,
+		"retry_config": map[string]any{
+			"max_retries":               4,
+			"initial_sleep_duration_ms": 1000,
+			"exponential_multiplier":    2,
+			"include_error_feedback":    false,
+		},
+		"session_summary_prompt_override": "",
+		"use_model_reported_token_count":  true,
+	}
+}
+
+func cloneJSONMap(src map[string]any) map[string]any {
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = cloneJSONValue(v)
+	}
+	return dst
+}
+
+func cloneJSONValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		return cloneJSONMap(val)
+	case []any:
+		cp := make([]any, len(val))
+		for i, item := range val {
+			cp[i] = cloneJSONValue(item)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func buildCatalogModelExperiments(slot string, maxTok, maxOut int, template map[string]any) map[string]any {
+	cfgMap := defaultCatalogCheckpointerTemplate()
+	if template != nil {
+		cfgMap = cloneJSONMap(template)
+	}
+
+	tokenThreshold := min(50000, max(4096, maxTok/4))
+	if tokenThreshold >= maxTok {
+		tokenThreshold = max(1, maxTok/2)
+	}
+	cpMaxOut := min(32768, maxOut)
+	if cpMaxOut >= maxTok {
+		cpMaxOut = max(1, maxTok/2)
+	}
+
+	for _, dropKey := range []string{
+		"maxTokenLimit",
+		"tokenThreshold",
+		"maxOutputTokens",
+		"checkpointModel",
+		"useLastPlannerModel",
+		"useModelReportedTokenCount",
+		"sessionSummaryPromptOverride",
+		"context_window",
+		"contextWindow",
+	} {
+		delete(cfgMap, dropKey)
+	}
+
+	cfgMap["enabled"] = true
+	cfgMap["strategy"] = cascadeCheckpointerSameModel
+	cfgMap["max_token_limit"] = strconv.Itoa(maxTok)
+	cfgMap["token_threshold"] = strconv.Itoa(tokenThreshold)
+	cfgMap["max_output_tokens"] = strconv.Itoa(cpMaxOut)
+	cfgMap["checkpoint_model"] = slot
+	cfgMap["use_last_planner_model"] = true
+	cfgMap["use_model_reported_token_count"] = true
+	cfgMap["session_summary_prompt_override"] = ""
+
+	raw, err := json.Marshal(cfgMap)
+	if err != nil {
+		return nil
+	}
+	return map[string]any{
+		"experiments": map[string]any{
+			cascadeCheckpointerExperimentKey: map[string]any{
+				"stringValue": string(raw),
+			},
+		},
+	}
 }
 
 func clearPlannedBYOMEntries(modelsMap, groupedMap map[string]any, ownedModelKeys, ownedGroupKeys map[string]bool) {

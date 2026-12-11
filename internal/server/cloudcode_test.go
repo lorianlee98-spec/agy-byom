@@ -751,3 +751,302 @@ func TestUnlockOrchestratorUnifiedCatalogFeatures(t *testing.T) {
 		}
 	}
 }
+
+func parseCatalogCheckpointer(t *testing.T, models map[string]any, key string) (map[string]any, map[string]any, map[string]any) {
+	t.Helper()
+	entry, ok := models[key].(map[string]any)
+	if !ok {
+		t.Fatalf("missing catalog entry %q", key)
+	}
+	me, ok := entry["modelExperiments"].(map[string]any)
+	if !ok {
+		t.Fatalf("entry %q missing modelExperiments", key)
+	}
+	exps, ok := me["experiments"].(map[string]any)
+	if !ok {
+		t.Fatalf("entry %q missing modelExperiments.experiments", key)
+	}
+	cp, ok := exps["CASCADE_USE_EXPERIMENT_CHECKPOINTER"].(map[string]any)
+	if !ok {
+		t.Fatalf("entry %q missing CASCADE_USE_EXPERIMENT_CHECKPOINTER", key)
+	}
+	raw, ok := cp["stringValue"].(string)
+	if !ok || raw == "" {
+		t.Fatalf("entry %q CASCADE_USE_EXPERIMENT_CHECKPOINTER missing stringValue: %+v", key, cp)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		t.Fatalf("unmarshal checkpointer stringValue for %q: %v", key, err)
+	}
+	return entry, exps, parsed
+}
+
+func TestCatalogCheckpointerExperimentMatchesContextWindow(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Antigravity.UnlockOrchestrator = true
+	cfg.Providers = []config.ProviderConfig{{
+		ID:      "chatgpt-sub",
+		Name:    "ChatGPT Subscription",
+		Enabled: true,
+		API:     "openai-responses",
+		BaseURL: "https://chatgpt.com/backend-api/codex",
+		Models: []config.ModelConfig{
+			{
+				ID:            "gpt-6.2-sol",
+				Alias:         "gpt-6.2-sol",
+				Name:          "GPT-6.2-Sol",
+				Enabled:       true,
+				Reasoning:     true,
+				ContextWindow: 500000,
+				MaxTokens:     128000,
+				Thinking:      config.ThinkingConfig{Mode: "anthropic-adaptive", Efforts: []string{"high", "max"}, DefaultLevel: "max"},
+			},
+			{
+				ID:            "small-local",
+				Alias:         "small-local",
+				Name:          "Small Local",
+				Enabled:       true,
+				Reasoning:     false,
+				ContextWindow: 64000,
+				MaxTokens:     16384,
+			},
+			{
+				ID:            "tiny-local",
+				Alias:         "tiny-local",
+				Name:          "Tiny Local",
+				Enabled:       true,
+				Reasoning:     false,
+				ContextWindow: 4096,
+				MaxTokens:     4096,
+			},
+			{
+				ID:            "default-ctx",
+				Alias:         "default-ctx",
+				Name:          "Default Ctx",
+				Enabled:       true,
+				Reasoning:     false,
+				ContextWindow: 0,
+				MaxTokens:     0,
+			},
+		},
+	}}
+
+	doc := map[string]any{
+		"models": map[string]any{
+			"gemini-4-neon-xhigh": map[string]any{"model": "MODEL_PLACEHOLDER_M535", "displayName": "Gemini 4 Neon (XHigh)"},
+		},
+		"groupedModels": map[string]any{
+			"gemini-4-neon": map[string]any{"displayName": "Gemini 4 Neon"},
+		},
+		"agentModelSorts": []any{},
+	}
+
+	InjectBYOMModelsIntoCatalog(doc, cfg)
+	models := doc["models"].(map[string]any)
+
+	if _, mutated := models["gemini-4-neon-xhigh"].(map[string]any)["modelExperiments"]; mutated {
+		t.Fatalf("native model entry was unexpectedly mutated: %+v", models["gemini-4-neon-xhigh"])
+	}
+
+	cases := []struct {
+		key               string
+		wantCatalogMaxTok int
+		wantMaxTokenLimit string
+		wantThreshold     string
+		wantMaxOutput     string
+	}{
+		{key: "byom/gpt-6.2-sol-max", wantCatalogMaxTok: 628000, wantMaxTokenLimit: "500000", wantThreshold: "50000", wantMaxOutput: "32768"},
+		{key: "byom/gpt-6.2-sol-high", wantCatalogMaxTok: 628000, wantMaxTokenLimit: "500000", wantThreshold: "50000", wantMaxOutput: "32768"},
+		{key: "gemini-pro-orchestrator", wantCatalogMaxTok: 628000, wantMaxTokenLimit: "500000", wantThreshold: "50000", wantMaxOutput: "32768"},
+		{key: "byom/small-local", wantCatalogMaxTok: 104000, wantMaxTokenLimit: "64000", wantThreshold: "16000", wantMaxOutput: "16384"},
+		{key: "byom/tiny-local", wantCatalogMaxTok: 44096, wantMaxTokenLimit: "4096", wantThreshold: "2048", wantMaxOutput: "2048"},
+		{key: "byom/default-ctx", wantCatalogMaxTok: 265536, wantMaxTokenLimit: "200000", wantThreshold: "50000", wantMaxOutput: "32768"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.key, func(t *testing.T) {
+			entry, _, parsed := parseCatalogCheckpointer(t, models, tc.key)
+			if entry["maxTokens"] != tc.wantCatalogMaxTok {
+				t.Errorf("maxTokens = %v, want %d", entry["maxTokens"], tc.wantCatalogMaxTok)
+			}
+			if parsed["max_token_limit"] != tc.wantMaxTokenLimit {
+				t.Errorf("max_token_limit = %v, want %q", parsed["max_token_limit"], tc.wantMaxTokenLimit)
+			}
+			if parsed["token_threshold"] != tc.wantThreshold {
+				t.Errorf("token_threshold = %v, want %q", parsed["token_threshold"], tc.wantThreshold)
+			}
+			if parsed["max_output_tokens"] != tc.wantMaxOutput {
+				t.Errorf("max_output_tokens = %v, want %q", parsed["max_output_tokens"], tc.wantMaxOutput)
+			}
+			if parsed["checkpoint_model"] != entry["model"] {
+				t.Errorf("checkpoint_model = %v, want %v", parsed["checkpoint_model"], entry["model"])
+			}
+			if parsed["enabled"] != true {
+				t.Errorf("enabled = %v, want true", parsed["enabled"])
+			}
+			if parsed["strategy"] != "CHECKPOINT_STRATEGY_SAME_MODEL" {
+				t.Errorf("strategy = %v, want CHECKPOINT_STRATEGY_SAME_MODEL", parsed["strategy"])
+			}
+			if parsed["use_last_planner_model"] != true {
+				t.Errorf("use_last_planner_model = %v, want true", parsed["use_last_planner_model"])
+			}
+			if parsed["use_model_reported_token_count"] != true {
+				t.Errorf("use_model_reported_token_count = %v, want true", parsed["use_model_reported_token_count"])
+			}
+			if parsed["session_summary_prompt_override"] != "" {
+				t.Errorf("session_summary_prompt_override = %v, want empty string", parsed["session_summary_prompt_override"])
+			}
+		})
+	}
+}
+
+func TestCatalogCheckpointerInheritsUpstreamTemplate(t *testing.T) {
+	baseCfg := func(ctxWindow int) config.Config {
+		cfg := config.DefaultConfig()
+		cfg.Providers = []config.ProviderConfig{{
+			ID:      "chatgpt-sub",
+			Name:    "ChatGPT Subscription",
+			Enabled: true,
+			API:     "openai-responses",
+			BaseURL: "https://chatgpt.com/backend-api/codex",
+			Models: []config.ModelConfig{{
+				ID:            "gpt-6.2-sol",
+				Alias:         "gpt-6.2-sol",
+				Name:          "GPT-6.2-Sol",
+				Enabled:       true,
+				Reasoning:     false,
+				ContextWindow: ctxWindow,
+				MaxTokens:     128000,
+			}},
+		}}
+		return cfg
+	}
+
+	t.Run("inline native modelExperiments", func(t *testing.T) {
+		nativeRaw := `{
+			"strategy": "CHECKPOINT_STRATEGY_SAME_MODEL",
+			"maxTokenLimit": "512000",
+			"token_threshold": "50000",
+			"max_overhead_ratio": "0.20",
+			"enabled": true,
+			"max_output_tokens": "32768",
+			"checkpoint_model": "MODEL_PLACEHOLDER_M50",
+			"use_last_planner_model": true,
+			"is_sync": true,
+			"full_async": true,
+			"context_window": "1048576",
+			"retry_config": {"max_retries": 6, "initial_sleep_duration_ms": 500, "exponential_multiplier": 2, "include_error_feedback": true},
+			"session_summary_prompt_override": "Gemini-only prompt",
+			"use_model_reported_token_count": true
+		}`
+		disabledRaw := `{"strategy":"CHECKPOINT_STRATEGY_UNSPECIFIED","enabled":false,"max_overhead_ratio":"0.99"}`
+		doc := map[string]any{
+			"models": map[string]any{
+				"a-disabled-native": map[string]any{
+					"model": "MODEL_PLACEHOLDER_M1",
+					"modelExperiments": map[string]any{
+						"experiments": map[string]any{
+							"CASCADE_USE_EXPERIMENT_CHECKPOINTER": map[string]any{"stringValue": disabledRaw},
+						},
+					},
+				},
+				"gemini-4-neon-xhigh": map[string]any{
+					"model": "MODEL_PLACEHOLDER_M535",
+					"modelExperiments": map[string]any{
+						"experiments": map[string]any{
+							"CASCADE_USE_EXPERIMENT_CHECKPOINTER":               map[string]any{"stringValue": nativeRaw},
+							"CASCADE_USE_EXPERIMENT_CHECKPOINTER/claude-1m_840": map[string]any{"stringValue": nativeRaw},
+						},
+					},
+				},
+			},
+			"agentModelSorts": []any{},
+		}
+
+		InjectBYOMModelsIntoCatalog(doc, baseCfg(500000))
+		models := doc["models"].(map[string]any)
+		entry, exps, parsed := parseCatalogCheckpointer(t, models, "byom/gpt-6.2-sol")
+
+		if parsed["full_async"] != true {
+			t.Errorf("full_async = %v, want inherited true", parsed["full_async"])
+		}
+		if parsed["max_overhead_ratio"] != "0.20" {
+			t.Errorf("max_overhead_ratio = %v, want inherited 0.20", parsed["max_overhead_ratio"])
+		}
+		retryCfg, ok := parsed["retry_config"].(map[string]any)
+		if !ok || retryCfg["max_retries"] != float64(6) || retryCfg["include_error_feedback"] != true {
+			t.Errorf("retry_config = %+v, want inherited max_retries=6 and include_error_feedback=true", parsed["retry_config"])
+		}
+		if parsed["max_token_limit"] != "500000" {
+			t.Errorf("max_token_limit = %v, want 500000", parsed["max_token_limit"])
+		}
+		if _, dup := parsed["maxTokenLimit"]; dup {
+			t.Errorf("camelCase duplicate maxTokenLimit survived alongside max_token_limit: %+v", parsed)
+		}
+		if _, leaked := parsed["context_window"]; leaked {
+			t.Errorf("upstream context_window leaked into BYOM checkpointer: %+v", parsed)
+		}
+		if parsed["checkpoint_model"] != entry["model"] {
+			t.Errorf("checkpoint_model = %v, want BYOM slot %v", parsed["checkpoint_model"], entry["model"])
+		}
+		if parsed["session_summary_prompt_override"] != "" {
+			t.Errorf("session_summary_prompt_override = %v, want empty string", parsed["session_summary_prompt_override"])
+		}
+		if _, copiedVariant := exps["CASCADE_USE_EXPERIMENT_CHECKPOINTER/claude-1m_840"]; copiedVariant {
+			t.Errorf("variant experiment key should not be copied onto BYOM model: %+v", exps)
+		}
+
+		// Native entry must remain untouched.
+		gotNative := models["gemini-4-neon-xhigh"].(map[string]any)["modelExperiments"].(map[string]any)["experiments"].(map[string]any)["CASCADE_USE_EXPERIMENT_CHECKPOINTER"].(map[string]any)["stringValue"]
+		if gotNative != nativeRaw {
+			t.Fatalf("native checkpointer stringValue mutated")
+		}
+
+		// Re-injecting with a smaller ContextWindow updates max_token_limit without reading stale BYOM state.
+		InjectBYOMModelsIntoCatalog(doc, baseCfg(300000))
+		_, _, updated := parseCatalogCheckpointer(t, models, "byom/gpt-6.2-sol")
+		if updated["max_token_limit"] != "300000" || updated["full_async"] != true {
+			t.Fatalf("re-injected checkpointer = %+v, want max_token_limit=300000 and full_async=true", updated)
+		}
+	})
+
+	t.Run("sharedModelExperiments fallback", func(t *testing.T) {
+		sharedRaw := `{
+			"strategy": "CHECKPOINT_STRATEGY_SAME_MODEL",
+			"max_token_limit": "512000",
+			"token_threshold": "50000",
+			"max_overhead_ratio": "0.18",
+			"enabled": true,
+			"moving_window_size": 12,
+			"checkpoint_model": "MODEL_PLACEHOLDER_M50",
+			"use_last_planner_model": true,
+			"use_model_reported_token_count": true
+		}`
+		doc := map[string]any{
+			"models": map[string]any{
+				"gemini-4-neon-xhigh": map[string]any{
+					"model":              "MODEL_PLACEHOLDER_M535",
+					"modelExperimentIds": []any{"default-cp"},
+				},
+			},
+			"sharedModelExperiments": map[string]any{
+				"default-cp": map[string]any{
+					"experiments": map[string]any{
+						"CASCADE_USE_EXPERIMENT_CHECKPOINTER": map[string]any{"stringValue": sharedRaw},
+					},
+				},
+			},
+			"agentModelSorts": []any{},
+		}
+
+		InjectBYOMModelsIntoCatalog(doc, baseCfg(500000))
+		models := doc["models"].(map[string]any)
+		entry, _, parsed := parseCatalogCheckpointer(t, models, "byom/gpt-6.2-sol")
+		if parsed["max_overhead_ratio"] != "0.18" || parsed["moving_window_size"] != float64(12) {
+			t.Errorf("sharedModelExperiments template fields not inherited: %+v", parsed)
+		}
+		if parsed["max_token_limit"] != "500000" || parsed["checkpoint_model"] != entry["model"] {
+			t.Errorf("override mismatch: max_token_limit=%v checkpoint_model=%v want 500000/%v", parsed["max_token_limit"], parsed["checkpoint_model"], entry["model"])
+		}
+	})
+}

@@ -50,6 +50,7 @@ type Server struct {
 	stageUpdateFn        func(context.Context, version.ApplyOptions) (version.ApplyResult, error)
 	launchFinishUpdateFn func(exe string, args []string) error
 	serviceInstalledFn   func() bool
+	portOverride         atomic.Int32
 }
 
 func New(store *config.Store, tel *telemetry.Store) *Server {
@@ -192,6 +193,10 @@ func (s *Server) Handler() http.Handler {
 	return s.mux
 }
 
+func (s *Server) SetPortOverride(port int) {
+	s.portOverride.Store(int32(port))
+}
+
 func (s *Server) ListenAddr() string {
 	cfg := s.store.Get()
 	host := cfg.Server.Host
@@ -199,7 +204,10 @@ func (s *Server) ListenAddr() string {
 		host = config.DefaultListenHost
 	}
 	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-	port := cfg.Server.Port
+	port := int(s.portOverride.Load())
+	if port <= 0 {
+		port = cfg.Server.Port
+	}
 	if port == 0 {
 		port = config.DefaultListenPort
 	}

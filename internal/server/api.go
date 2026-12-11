@@ -125,7 +125,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":         version.Version,
 		"uptimeSec":       int64(time.Since(s.startedAt).Seconds()),
-		"endpoint":        antigravity.EndpointBase(cfg),
+		"endpoint":        s.endpointBase(cfg),
 		"configPath":      s.store.Path(),
 		"inFlight":        s.guard.InFlight(),
 		"health":          s.guard.Snapshot(providerIDs),
@@ -374,13 +374,20 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) endpointBase(cfg config.Config) string {
+	if port := int(s.portOverride.Load()); port > 0 {
+		cfg.Server.Port = port
+	}
+	return antigravity.EndpointBase(cfg)
+}
+
 func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 	// SecretString.MarshalJSON automatically masks all API keys!
 	cfg := s.store.Get()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"config":     cfg,
 		"configPath": s.store.Path(),
-		"endpoint":   antigravity.EndpointBase(cfg),
+		"endpoint":   s.endpointBase(cfg),
 	})
 }
 

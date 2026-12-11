@@ -802,3 +802,122 @@ func TestBuildLineFormatsIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestServePortOverrideDoesNotMutateVault(t *testing.T) {
+	home := cliEnv(t)
+	const vaultPort = 24180
+	cfgPath := writeVault(t, home, vaultPort, nil)
+	beforeRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read initial vault: %v", err)
+	}
+
+	overridePort := closedGatewayPort(t)
+	if overridePort == vaultPort {
+		overridePort = closedGatewayPort(t)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	origFlush := flushTelemetry
+	defer func() { flushTelemetry = origFlush }()
+	flushTelemetry = func(*telemetry.Store) {}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runServe(ctx, []string{"--config", cfgPath, "--port", strconv.Itoa(overridePort)})
+	}()
+
+	overrideBase := fmt.Sprintf("http://127.0.0.1:%d", overridePort)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, gerr := http.Get(overrideBase + "/healthz")
+		if gerr == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		select {
+		case serr := <-done:
+			t.Fatalf("runServe exited before serving %s: %v", overrideBase, serr)
+		default:
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("gateway never answered /healthz on %s", overrideBase)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	resp, err := http.Get(overrideBase + "/api/v1/overview")
+	if err != nil {
+		cancel()
+		t.Fatalf("GET /api/v1/overview: %v", err)
+	}
+	var overview struct {
+		Endpoint string `json:"endpoint"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&overview); err != nil {
+		resp.Body.Close()
+		cancel()
+		t.Fatalf("decode overview: %v", err)
+	}
+	resp.Body.Close()
+	if overview.Endpoint != overrideBase {
+		cancel()
+		t.Fatalf("overview endpoint = %q, want %q", overview.Endpoint, overrideBase)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runServe returned error on shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runServe did not stop after context cancellation")
+	}
+
+	afterRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read vault after serve: %v", err)
+	}
+	if string(afterRaw) != string(beforeRaw) {
+		store, rerr := config.NewStore(cfgPath)
+		gotPort := 0
+		if rerr == nil {
+			gotPort = store.Get().Server.Port
+		}
+		t.Fatalf("serve --port mutated %s (server.port=%d, want %d)", cfgPath, gotPort, vaultPort)
+	}
+}
+
+func TestServeRejectsInvalidPortOverrideWithoutMutatingVault(t *testing.T) {
+	home := cliEnv(t)
+	vaultPort := closedGatewayPort(t)
+	cfgPath := writeVault(t, home, vaultPort, nil)
+	beforeRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read initial vault: %v", err)
+	}
+
+	for _, badPort := range []string{"-1", "80", "70000"} {
+		t.Run("port="+badPort, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			err := runServe(ctx, []string{"--config", cfgPath, "--port", badPort})
+			if err == nil || !strings.Contains(err.Error(), "between 1024 and 65535") {
+				t.Fatalf("runServe --port %s err = %v, want port range validation error", badPort, err)
+			}
+			afterRaw, rerr := os.ReadFile(cfgPath)
+			if rerr != nil {
+				t.Fatalf("read vault after invalid --port: %v", rerr)
+			}
+			if string(afterRaw) != string(beforeRaw) {
+				t.Fatalf("invalid --port %s mutated vault %s", badPort, cfgPath)
+			}
+		})
+	}
+}

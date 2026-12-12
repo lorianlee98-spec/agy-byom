@@ -1,3 +1,7 @@
+// [INPUT]: Gemini wire requests, resolved provider routes and account state.
+// [OUTPUT]: Provider requests, Gemini streams or unary replies and usage events.
+// [POS]: Owns provider dispatch, subscription affinity, retries and stream commit.
+// [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package server
 
 import (
@@ -873,6 +877,15 @@ func (s *Server) executeOpenAITarget(
 	})
 }
 
+// Subscription credentials belong to the account's endpoint, not the last
+// provider URL saved by the model picker.
+func (s *Server) subscriptionResponsesURL(mode string) string {
+	if mode == auth.AuthModeCodex {
+		return s.siwc.CodexResponsesURL()
+	}
+	return strings.TrimRight(s.siwc.ResourceURL(), "/") + "/responses"
+}
+
 func buildOpenAIResponsesURL(baseURL string) string {
 	b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if strings.HasSuffix(b, "/responses") {
@@ -1093,14 +1106,18 @@ func (s *Server) executeResponsesOnce(
 	if isSIWC {
 		prov.AuthType = "bearer"
 		prov.APIKey = config.NewSecret(siwcToken)
-		if isCodex {
-			endpoint = s.siwc.CodexResponsesURL()
-		} else {
-			// The resource URL embeds the version prefix already (…/v1).
-			endpoint = strings.TrimRight(s.siwc.ResourceURL(), "/") + "/responses"
-		}
+		endpoint = s.subscriptionResponsesURL(ti.AuthMode)
 	} else if prov.AuthType == "" {
 		prov.AuthType = "bearer"
+	}
+
+	toolCtx := protocol.NewToolResponseContext(gReq)
+	// ChatGPT uses the session-id header for affinity, independently of the
+	// accounting key in the body. Never send a local session ID or path.
+	sessionID := promptCacheKey
+	if isSIWC && toolCtx.SessionScope != "" {
+		digest := sha256.Sum256([]byte(promptCacheKey + "\x00" + toolCtx.SessionScope))
+		sessionID = "agy-byom-" + hex.EncodeToString(digest[:16])
 	}
 
 	reqStart := time.Now()
@@ -1119,11 +1136,14 @@ func (s *Server) executeResponsesOnce(
 			return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
-		if isStream || isCodex {
+		if rReq.Stream {
 			httpReq.Header.Set("Accept", "text/event-stream")
 		}
+		if isSIWC && rReq.PromptCacheKey != "" {
+			httpReq.Header.Set("session-id", sessionID)
+		}
 		if isCodex {
-			auth.ApplyCodexHeaders(httpReq, codexAccountID, promptCacheKey)
+			auth.ApplyCodexHeaders(httpReq, codexAccountID, sessionID)
 		}
 		applyProviderAuth(httpReq, prov)
 
@@ -1190,11 +1210,10 @@ func (s *Server) executeResponsesOnce(
 	if !isStream {
 		ttft := time.Since(reqStart).Milliseconds()
 		var rResp *protocol.ResponsesObject
-		if isCodex {
-			// The Codex backend always streams, even for unary callers.
+		if isCodex || (rReq.Stream && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")) {
 			collected, cerr := protocol.CollectResponsesSSE(resp.Body)
 			if cerr != nil {
-				return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, fmt.Errorf("collect codex responses stream: %w", cerr)
+				return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, fmt.Errorf("collect responses stream: %w", cerr)
 			}
 			rResp = collected
 		} else {
@@ -1204,7 +1223,7 @@ func (s *Server) executeResponsesOnce(
 			}
 			rResp = &obj
 		}
-		gResp, usage, cerr := protocol.ResponsesUnaryToGemini(rResp, target.Ref, officialOpenAI, protocol.NewToolResponseContext(gReq))
+		gResp, usage, cerr := protocol.ResponsesUnaryToGemini(rResp, target.Ref, officialOpenAI, toolCtx)
 		if cerr != nil {
 			return http.StatusBadGateway, ttft, usage, cerr
 		}
@@ -1222,7 +1241,7 @@ func (s *Server) executeResponsesOnce(
 		w.Header().Set("X-BYOM-Account", ti.Account.ID)
 	}
 	status, ttft, usage, err := s.writeGeminiStreamResponse(w, reqStart, wantSSE, target, func(emit func(*protocol.GeminiResponse) error) (protocol.UsageSnapshot, error) {
-		return protocol.StreamResponsesToGemini(resp.Body, target.Ref, officialOpenAI, emit, protocol.NewToolResponseContext(gReq))
+		return protocol.StreamResponsesToGemini(resp.Body, target.Ref, officialOpenAI, emit, toolCtx)
 	})
 	return status, ttft, usage, err
 }

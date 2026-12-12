@@ -45,7 +45,7 @@ Mục 6 trong [Điều khoản bổ sung của Antigravity](https://antigravity.
 
 ## Điểm nổi bật
 
-- **Mọi giao thức provider:** Anthropic Messages (`/v1/messages`, điểm ngắt prompt cache trượt, adaptive thinking và ranh giới thinking chưa ký tách biệt `api.anthropic.com` / Claude với các backend không phải Claude), OpenAI Chat Completions (kèm tùy chọn `preserveReasoning` tắt mặc định), OpenAI Responses API, và prefix `developer` cache được cho GPT-6.2 Codex (`gpt-6.2-astra` / `gpt-6.2-sol`).
+- **Mọi giao thức provider:** Anthropic Messages (`/v1/messages`, điểm ngắt prompt cache trượt, adaptive thinking và ranh giới thinking chưa ký tách biệt `api.anthropic.com` / Claude với các backend không phải Claude), OpenAI Chat Completions (kèm tùy chọn `preserveReasoning` tắt mặc định), OpenAI Responses API, và định tuyến theo phiên ChatGPT với tiền tố `developer` có thể lưu đệm trên SIWC và Codex từ GPT-6.2.
 - **Pool nhiều tài khoản ChatGPT Subscription** (Free/Plus/Pro qua Codex OAuth hoặc nhập `~/.codex/auth.json`): xoay vòng Fill-First / Round-Robin với sticky window giữ cache nóng, tự động cooldown khi gặp 429, và thanh quota trực tiếp từng tài khoản kèm đếm ngược reset.
 - **Kiro subscription:** đăng nhập qua trình duyệt hoặc dùng lại phiên `kiro-cli` / Kiro IDE, kèm mức dùng credit trực tiếp và thời điểm reset trong Studio.
 - **Orchestrator + Executor + `/swarm`:** pha trộn tự do BYOM với model gốc; `ReplayCache` phía server có giới hạn thay cho `thoughtSignature` của Gemini, tránh lỗi HTTP 400 `INVALID_THOUGHT_SIGNATURE` khi đổi model.

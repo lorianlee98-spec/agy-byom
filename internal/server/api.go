@@ -1,3 +1,7 @@
+// [INPUT]: Local management requests, configured providers and account dialects.
+// [OUTPUT]: Studio and CLI actions, discovery, connectivity and tool diagnostics.
+// [POS]: Hosts gateway administration and probes alongside the generation proxy.
+// [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package server
 
 import (
@@ -1109,12 +1113,8 @@ func (s *Server) hydrateActionAuth(ctx context.Context, prov *config.ProviderCon
 		}
 		prov.AuthType = "bearer"
 		prov.APIKey = config.NewSecret(ti.AccessToken)
-		if strings.TrimSpace(prov.BaseURL) == "" {
-			if ti.AuthMode == auth.AuthModeCodex {
-				prov.BaseURL = auth.DefaultCodexBaseURL
-			} else {
-				prov.BaseURL = auth.DefaultSIWCResourceURL
-			}
+		if prov.API == "openai-responses" {
+			prov.BaseURL = s.subscriptionResponsesURL(ti.AuthMode)
 		}
 		return &ti, nil
 	}
@@ -1140,8 +1140,10 @@ func (s *Server) doProviderProbe(
 	if prov.API == "anthropic-messages" {
 		httpReq.Header.Set("anthropic-version", anthropicVersion)
 	}
-	if ti != nil && ti.AuthMode == auth.AuthModeCodex {
+	if payload["stream"] == true {
 		httpReq.Header.Set("Accept", "text/event-stream")
+	}
+	if ti != nil && ti.AuthMode == auth.AuthModeCodex {
 		auth.ApplyCodexHeaders(httpReq, ti.ChatGPTAccountID, derivePromptCacheKey(prov.ID, fmt.Sprint(payload["model"]), ""))
 	}
 	applyProviderAuth(httpReq, prov)
@@ -1251,7 +1253,7 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 		testPayload = map[string]any{
 			"model":  modelID,
 			"store":  false,
-			"stream": false,
+			"stream": isSIWC,
 			"input": []map[string]any{{
 				"role":    "user",
 				"content": "Reply with exactly: OK",
@@ -1264,8 +1266,6 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 			testPayload["max_output_tokens"] = 32
 		}
 		if isCodex {
-			endpoint = s.siwc.CodexResponsesURL()
-			testPayload["stream"] = true
 			testPayload["instructions"] = "You are a helpful coding assistant."
 			testPayload["input"] = []map[string]any{{
 				"type": "message",
@@ -1328,7 +1328,7 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 			CompletionTokens int `json:"completion_tokens"`
 		} `json:"usage"`
 	}
-	if isCodex {
+	if isSIWC && prov.API == "openai-responses" {
 		collected, cerr := protocol.CollectResponsesSSE(bytes.NewReader(respBody))
 		if cerr != nil {
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -1487,9 +1487,6 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(raw, &payloadMap)
 	case "openai-responses":
 		endpoint = buildOpenAIResponsesURL(provCopy.BaseURL)
-		if isCodex {
-			endpoint = s.siwc.CodexResponsesURL()
-		}
 		rReq, err := protocol.GeminiToResponses(gReq, protocol.ResponsesOptions{
 			TranslateOptions: tOpts,
 			OfficialOpenAI:   isSIWC || isOfficialOpenAIBase(provCopy.BaseURL),
@@ -1546,7 +1543,7 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case "openai-responses":
-		if isCodex {
+		if isSIWC {
 			var collected *protocol.ResponsesObject
 			collected, parseErr = protocol.CollectResponsesSSE(bytes.NewReader(respBody))
 			if parseErr == nil {

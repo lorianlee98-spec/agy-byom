@@ -1,3 +1,7 @@
+// [INPUT]: Synthetic Gemini requests, Responses payloads and stream events.
+// [OUTPUT]: Codex wire, cache prefix and stream collection regression checks.
+// [POS]: Exercises the Codex dialect of the Responses translator.
+// [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package protocol
 
 import (
@@ -150,6 +154,14 @@ func TestGeminiToResponsesCodexInstructionPlacement(t *testing.T) {
 	}{
 		{"astra", astra, true, true, false, multipart, conversation, defaultInstructions, prefixed},
 		{"sol", sol, true, true, false, multipart, conversation, defaultInstructions, prefixed},
+		{"6.3", "gpt-6.3-astra", true, true, false, multipart, conversation, defaultInstructions, prefixed},
+		{"numeric minor", "gpt-6.10-next", true, true, false, multipart, conversation, defaultInstructions, prefixed},
+		{"future major", "gpt-7", true, true, false, multipart, conversation, defaultInstructions, prefixed},
+		{"future snapshot", "gpt-10.1-new-2027-01-01", true, true, false, multipart, conversation, defaultInstructions, prefixed},
+		{"bad version", "gpt-6.3x-astra", true, true, false, multipart, conversation, joined, userOnly},
+		{"lookalike", "vendor/gpt-7", true, true, false, multipart, conversation, joined, userOnly},
+		{"future cache disabled", "gpt-7", true, false, false, multipart, conversation, joined, userOnly},
+		{"future compaction", "gpt-7", true, true, true, multipart, conversation, joined, userOnly},
 		{"other model", "gpt-6.1-terra", true, true, false, multipart, conversation, joined, userOnly},
 		{"similar model name", astra + "-preview", true, true, false, multipart, conversation, joined, userOnly},
 		{"cache disabled", astra, true, false, false, multipart, conversation, joined, userOnly},

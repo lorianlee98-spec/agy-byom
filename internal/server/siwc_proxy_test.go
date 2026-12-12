@@ -139,6 +139,12 @@ func TestSubscriptionCacheAffinity(t *testing.T) {
 			capture := &codexCapture{}
 			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				capture.record(r)
+				if dialect == "siwc" {
+					// The subscription endpoint can return SSE without a Content-Type.
+					w.Header()["Content-Type"] = nil
+					_, _ = fmt.Fprintln(w, `data: {"type":"response.completed","response":{"id":"resp","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"pong"}]}]}}`)
+					return
+				}
 				codexSSE(w, "pong")
 			}))
 			defer backend.Close()

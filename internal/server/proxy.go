@@ -5,6 +5,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -1210,15 +1211,21 @@ func (s *Server) executeResponsesOnce(
 	if !isStream {
 		ttft := time.Since(reqStart).Milliseconds()
 		var rResp *protocol.ResponsesObject
-		if isCodex || (rReq.Stream && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")) {
-			collected, cerr := protocol.CollectResponsesSSE(resp.Body)
+		// SIWC may omit Content-Type for SSE or return a JSON object after refresh.
+		body := bufio.NewReader(resp.Body)
+		first, err := body.Peek(1)
+		if err != nil {
+			return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, fmt.Errorf("read responses payload: %w", err)
+		}
+		if rReq.Stream && first[0] != '{' {
+			collected, cerr := protocol.CollectResponsesSSE(body)
 			if cerr != nil {
 				return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, fmt.Errorf("collect responses stream: %w", cerr)
 			}
 			rResp = collected
 		} else {
 			var obj protocol.ResponsesObject
-			if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&obj); err != nil {
+			if err := json.NewDecoder(io.LimitReader(body, 32<<20)).Decode(&obj); err != nil {
 				return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, fmt.Errorf("decode responses unary payload: %w", err)
 			}
 			rResp = &obj

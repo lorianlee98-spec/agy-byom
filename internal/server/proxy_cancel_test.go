@@ -1,3 +1,7 @@
+// [INPUT]: Request contexts, cancellation points and synthetic provider streams.
+// [OUTPUT]: Checks terminal HTTP status, telemetry and cancellation propagation.
+// [POS]: Gateway cancellation coverage across provider adapters.
+// [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package server
 
 import (
@@ -192,6 +196,40 @@ func TestExecuteResponsesOnceContextErrorReturnsContextStatus(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCanceledResponsesStreamPreservesPhase(t *testing.T) {
+	const created = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n"
+	const visible = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"visible\"}\n\n"
+	for _, tc := range []struct {
+		name, prefix string
+		status       int
+	}{
+		{"queued before output", created, statusClientClosedRequest},
+		{"already streaming", created + visible, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			issuer := newFakeSIWCIssuer(t)
+			srv := newSIWCTestServer(t, issuer, issuer.srv.URL)
+			srv.httpClient = &http.Client{Transport: cancelMockRoundTripper(func(req *http.Request) (*http.Response, error) {
+				defer req.Body.Close()
+				body := io.MultiReader(strings.NewReader(tc.prefix), &cancelOnReadBody{cancel: cancel, err: context.Canceled})
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body), Header: make(http.Header), Request: req}, nil
+			})}
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1beta/models/gpt-test:streamGenerateContent?alt=sse", strings.NewReader(siwcTestBody))
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			events := srv.telemetry.Summary(2).RecentRequests
+			if len(events) != 1 || events[0].StatusCode != tc.status || events[0].ErrorClass != "CANCELED" {
+				t.Fatalf("want one %d/CANCELED attempt, got %+v", tc.status, events)
+			}
+			if rec.Code != tc.status || (tc.status == http.StatusOK && (!strings.Contains(rec.Body.String(), "visible") || strings.Contains(rec.Body.String(), "error"))) {
+				t.Fatalf("unexpected downstream %d: %s", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
 

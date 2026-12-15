@@ -308,6 +308,7 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 				FallbackUsed:   fallbackUsed,
 				StatusCode:     recordedStatus,
 				LatencyMs:      latencyMs,
+				TTFTMs:         ttftMs,
 				ErrorClass:     string(errClass),
 				Error:          string(errClass) + ": " + telemetrySummary(statusCode, errClass),
 			})
@@ -650,7 +651,7 @@ func (s *Server) executeAnthropicTarget(
 	}
 
 	if streamErr != nil {
-		return http.StatusOK, ttftMs, usage, fmt.Errorf("%w: %v", errStreamCommitted, streamErr)
+		return http.StatusOK, ttftMs, usage, fmt.Errorf("%w: %w", errStreamCommitted, streamErr)
 	}
 	return http.StatusOK, ttftMs, usage, nil
 }
@@ -1333,9 +1334,12 @@ func (s *Server) writeGeminiStreamResponse(
 			// and drop the account header staged for this attempt so it
 			// cannot leak onto a later fallback's response.
 			w.Header().Del("X-BYOM-Account")
+			if errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, context.DeadlineExceeded) {
+				return upstreamContextStatus(streamErr), ttftMs, usage, streamErr
+			}
 			return http.StatusBadGateway, ttftMs, usage, streamErr
 		}
-		return http.StatusOK, ttftMs, usage, fmt.Errorf("%w: %v", errStreamCommitted, streamErr)
+		return http.StatusOK, ttftMs, usage, fmt.Errorf("%w: %w", errStreamCommitted, streamErr)
 	}
 	return http.StatusOK, ttftMs, usage, nil
 }

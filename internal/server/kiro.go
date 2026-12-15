@@ -1,9 +1,8 @@
+// [INPUT]: Routed Gemini requests and the configured Kiro account.
+// [OUTPUT]: Kiro request execution, streamed replies and provider probes.
+// [POS]: Adapts Kiro event streams through the Anthropic translator.
+// [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package server
-
-// Kiro subscription executor: build a generateAssistantResponse conversation
-// from the translated Anthropic request, send it with the account's sign-in,
-// and translate the AWS event stream back (the port of magpie's
-// internal/gateway/kiro.go).
 
 import (
 	"bytes"
@@ -404,7 +403,7 @@ func (s *Server) executeKiroTarget(
 		}
 	}
 	if streamErr != nil {
-		return http.StatusOK, ttftMs, usage, fmt.Errorf("%w: %v", errStreamCommitted, streamErr)
+		return http.StatusOK, ttftMs, usage, fmt.Errorf("%w: %w", errStreamCommitted, streamErr)
 	}
 	return http.StatusOK, ttftMs, usage, nil
 }

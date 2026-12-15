@@ -1,13 +1,19 @@
+// [INPUT]: Release metadata, controlled HTTP responses and update settings.
+// [OUTPUT]: Version comparison, refresh coalescing and cache lifecycle checks.
+// [POS]: Tests the update checker used by the CLI and the running gateway.
+// [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package version
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -311,29 +317,48 @@ func TestUpdateCheckerRefreshFailureFailsOpen(t *testing.T) {
 	}
 }
 
+type pendingRelease struct {
+	calls atomic.Int32
+	ready chan struct{}
+}
+
+func (p *pendingRelease) RoundTrip(req *http.Request) (*http.Response, error) {
+	p.calls.Add(1)
+	select {
+	case <-p.ready:
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"tag_name":"v9.9.9"}`))}, nil
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	}
+}
+
 func TestUpdateCheckerConcurrentRefreshIssuesOneRequest(t *testing.T) {
-	srv, calls := releaseServer(t, `{"tag_name":"v9.9.9"}`, 0)
-	checker := NewUpdateCheckerWithConfig("1.4.1", srv.URL, srv.Client(), time.Hour)
-
-	var wg sync.WaitGroup
-	results := make([]UpdateInfo, 4)
-	for i := range results {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			results[idx] = checker.Refresh(context.Background())
-		}(i)
-	}
-	wg.Wait()
-
-	if calls.Load() != 1 {
-		t.Fatalf("concurrent refreshes must collapse into one request, got %d", calls.Load())
-	}
-	for i, info := range results {
-		if info.LatestVersion != "9.9.9" {
-			t.Fatalf("result %d did not observe the fetched release: %+v", i, info)
+	synctest.Test(t, func(t *testing.T) {
+		release := &pendingRelease{ready: make(chan struct{})}
+		checker := NewUpdateCheckerWithConfig("1.4.1", "https://example.test/latest", &http.Client{Transport: release}, time.Hour)
+		var wg sync.WaitGroup
+		results := make([]UpdateInfo, 4)
+		for i := range results {
+			wg.Go(func() { results[i] = checker.Refresh(t.Context()) })
 		}
-	}
+		// Keep the request in flight until all four callers are blocked.
+		synctest.Wait()
+		close(release.ready)
+		wg.Wait()
+
+		if got := release.calls.Load(); got != 1 {
+			t.Fatalf("concurrent refreshes must collapse into one request, got %d", got)
+		}
+		for i, info := range results {
+			if info.LatestVersion != "9.9.9" {
+				t.Fatalf("result %d did not observe the fetched release: %+v", i, info)
+			}
+		}
+		checker.Refresh(t.Context())
+		if got := release.calls.Load(); got != 2 {
+			t.Fatalf("a later manual refresh must fetch again, got %d requests", got)
+		}
+	})
 }
 
 func TestUpdateCheckerStartBackgroundDoesNotBlock(t *testing.T) {

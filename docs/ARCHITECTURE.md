@@ -24,9 +24,10 @@
      - Places sliding `ephemeral` cache breakpoints within Anthropic's 4-breakpoint limit.
    - **OpenAI Chat Completions** (`openai.go`):
      - Translates unary and streaming `/v1/chat/completions`, `reasoning_effort`, enforces tool-call/result pairing (`sanitizeOpenAIMessages`), preserves explicit notices for non-image media/files, reads both `prompt_tokens_details.cached_tokens` and DeepSeek `prompt_cache_hit_tokens`, replays `reasoning_content` (and `ReplayCache` fallback) for assistant tool-call and plain assistant turns only when opt-in `preserveReasoning` is enabled, and emits streamed tool calls sorted by index.
-   - **OpenAI Responses API & ChatGPT Subscription OAuth** (`responses.go`, `replay_cache.go`, `internal/auth/siwc.go`):
+   - **OpenAI Responses API & ChatGPT Subscription OAuth** (`responses.go`, `responses_tools.go`, `responses_output.go`, `replay_cache.go`, `internal/auth/siwc.go`):
      - Translates unary and streaming `/v1/responses` with `instructions`, `input` items, `reasoning.effort` (preserving explicit `"none"` on official OpenAI Responses while clamping `"none"` to `"low"` on Codex), `prompt_cache_key`, and encrypted reasoning replay stored server-side in `ReplayCache` (emitting only `PlaceholderThoughtSignature` on the Gemini wire — see Section 4 below).
      - For `chatgpt-oauth` (`auth.openai.com` PKCE + OIDC/JWKS verification), uses `stream: true` and `store: false` for SIWC and Codex, collects SSE for unary clients, omits unsupported `max_output_tokens`, and refreshes tokens automatically with `0600` persistence.
+     - SIWC enables parallel function calls; Codex leaves batching to its backend. The translator validates a completed batch before dispatch, preserves upstream call IDs, and scopes missing IDs to the response and output index. Results follow call order. A result without an ID can match only one unclaimed call of that name in the current batch.
 
 ### B. CloudCode & AICode Interception (`internal/server/cloudcode.go`)
 
@@ -118,7 +119,7 @@ Hard-won invariants from production debugging in Antigravity Orchestrator/Execut
 - **Invariant:**
   - Every `thoughtSignature` emitted on the Gemini wire MUST be valid standard base64 (Antigravity's Go protobuf client unmarshals `Part.thoughtSignature` into `[]byte` and fails with `illegal base64 data` on raw strings like `"skip_thought_signature_validator"`). Use `protocol.PlaceholderThoughtSignature` (`"c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="`).
   - Never smuggle provider-specific replay blobs through `Part.thoughtSignature` on outgoing Gemini responses. Store replay data server-side in the bounded, TTL-expiring, thread-safe in-memory `ReplayCache` (`internal/protocol/replay_cache.go`; zero disk persistence).
-  - For OpenAI Responses (`internal/protocol/responses.go`), cache replay prefixes only for official OpenAI endpoints when the prefix is non-empty and every `reasoning` item carries non-empty `encrypted_content` (`canReplayResponsesPrefix`).
+  - For OpenAI Responses (`internal/protocol/responses_output.go`), cache replay prefixes only for official OpenAI endpoints when the prefix is non-empty and every `reasoning` item carries non-empty `encrypted_content` (`canReplayResponsesPrefix`).
   - Keep `sanitizeCloudCodeRequestBody` (`internal/server/cloudcode.go`) as defense-in-depth for legacy transcripts that still carry old BYOM-synthetic markers: match ONLY `protocol.IsBYOMSyntheticThoughtSignature(sig)` (replace with `PlaceholderThoughtSignature` on `functionCall`/`function_call`, delete on thinking/other parts), fail open on parse/gzip errors, and never mutate genuine native Google signatures. Note that this passthrough sanitizer only sees native Gemini traffic when the Desktop Hook (`CLOUD_CODE_URL`) or IDE `jetski.cloudCodeUrl` routes native requests through `agy-byom`, so keeping emitted wire signatures clean at the source is the primary guarantee.
 
 ### 2. Avoid identical consecutive tool-call polling loops against strict upstreams

@@ -1,3 +1,7 @@
+// [INPUT]: Gemini wire requests, resolved provider routes and account state.
+// [OUTPUT]: Provider requests, Gemini streams or unary replies and usage events.
+// [POS]: Owns provider dispatch, subscription affinity, retries and stream commit.
+// [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package server
 
 import (

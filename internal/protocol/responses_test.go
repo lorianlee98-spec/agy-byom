@@ -1,3 +1,7 @@
+// [INPUT]: Gemini and Responses fixtures, stream events and usage counters.
+// [OUTPUT]: Wire translation, replay and token conservation regression checks.
+// [POS]: Tests shared Responses behavior alongside the Codex-specific cases.
+// [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package protocol
 
 import (
@@ -76,6 +80,9 @@ func TestGeminiToResponsesAndSubscriptionMode(t *testing.T) {
 	}
 	if len(out.Tools) != 1 {
 		t.Fatalf("expected 1 tool, got %d", len(out.Tools))
+	}
+	if out.ParallelToolCalls == nil || !*out.ParallelToolCalls {
+		t.Error("subscription disabled parallel function calls")
 	}
 	props := out.Tools[0].Parameters["properties"].(map[string]any)
 	paths := props["paths"].(map[string]any)
@@ -501,8 +508,9 @@ func TestExtractResponsesCompletedPartsSynthesizesEmptyCallIDAndCachesReplay(t *
 	}
 	cid0 := parts[0].FunctionCall.ID
 	cid1 := parts[1].FunctionCall.ID
-	if strings.TrimSpace(cid0) == "" || cid0 != deterministicToolID(0, 0, 0, "lookup") {
-		t.Fatalf("first synthesized call_id mismatch: got %q, want %q", cid0, deterministicToolID(0, 0, 0, "lookup"))
+	const firstID = "toolu_665fc7c625f7170a"
+	if cid0 != firstID {
+		t.Fatalf("first synthesized call_id mismatch: got %q, want %q", cid0, firstID)
 	}
 	if strings.TrimSpace(cid1) == "" || cid1 == cid0 {
 		t.Fatalf("second synthesized call_id must be non-empty and distinct: %q vs %q", cid1, cid0)
@@ -588,5 +596,182 @@ func TestGeminiToResponsesCodexDemotesDuplicateToolOutputAsTypedMessage(t *testi
 	}
 	if !demotedFound {
 		t.Fatalf("expected Codex-typed demoted [Earlier tool result] user message, got %#v", out.Input)
+	}
+}
+
+func TestResponsesSameToolAcrossBatches(t *testing.T) {
+	call := func(id string) GeminiPart {
+		return GeminiPart{FunctionCall: &GeminiFunctionCall{ID: id, Name: "read", Args: map[string]any{"key": id}}}
+	}
+	reply := func(id, value string) GeminiPart {
+		return GeminiPart{FunctionResponse: &GeminiFunctionResponse{ID: id, Name: "read", Response: map[string]any{"output": value}}}
+	}
+	model := func(parts ...GeminiPart) GeminiContent { return GeminiContent{Role: "model", Parts: parts} }
+	user := func(parts ...GeminiPart) GeminiContent { return GeminiContent{Role: "user", Parts: parts} }
+	for _, tc := range []struct {
+		name    string
+		results []GeminiContent
+	}{
+		{"reversed", []GeminiContent{user(reply("b", "denied"), reply("a", "one"))}},
+		{"separate messages", []GeminiContent{user(reply("b", "denied")), user(reply("a", "one"))}},
+		{"split result with user text", []GeminiContent{user(reply("b", "denied"), GeminiPart{Text: "preserve this"}), user(reply("", "one"))}},
+		{"reserve explicit IDs first", []GeminiContent{user(reply("", "denied"), reply("a", "one"))}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := GeminiRequest{Contents: []GeminiContent{model(call("pending")), user(GeminiPart{Text: "new task"}), model(call("a"), call("b"))}}
+			req.Contents = append(req.Contents, tc.results...)
+			before, _ := json.Marshal(req)
+			out, err := GeminiToResponses(&req, ResponsesOptions{Subscription: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pairs []string
+			for _, item := range out.Input {
+				switch i := item.(type) {
+				case ResponsesFunctionCallItem:
+					pairs = append(pairs, "call:"+i.CallID)
+				case ResponsesFunctionOutputItem:
+					pairs = append(pairs, i.CallID+":"+i.Output)
+				}
+			}
+			if got := strings.Join(pairs, ","); got != "call:a,call:b,a:one,b:denied" {
+				t.Errorf("wrong batch or output order: %s", got)
+			}
+			raw, _ := json.Marshal(out.Input)
+			if strings.Count(string(before), "preserve this") != strings.Count(string(raw), "preserve this") {
+				t.Error("user text lost while reordering tool results")
+			}
+			after, _ := json.Marshal(req)
+			if string(before) != string(after) {
+				t.Error("mutated Gemini history")
+			}
+		})
+	}
+	req := &GeminiRequest{Contents: []GeminiContent{model(call("a"), call("b")), user(reply("", "two"), reply("", "one"))}}
+	if _, err := GeminiToResponses(req, ResponsesOptions{Subscription: true}); err == nil {
+		t.Error("two anonymous results for the same tool cannot safely be paired")
+	}
+}
+
+func TestResponsesSyntheticIDScope(t *testing.T) {
+	const body = `{"type":"function_call","name":"read","arguments":"{}"}`
+	run := func(id string) string {
+		t.Helper()
+		r, _, err := ResponsesUnaryToGemini(&ResponsesObject{ID: id, Status: "completed", Output: []json.RawMessage{json.RawMessage(body)}}, "m", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Candidates[0].Content.Parts[0].FunctionCall.ID
+	}
+	first := run("turn-a")
+	if first == "" || first != run("turn-a") || first == run("turn-b") {
+		t.Error("missing call ID must be stable within a response and distinct across responses")
+	}
+	if run("") == run("") {
+		t.Error("anonymous responses shared an ID")
+	}
+}
+
+func TestResponsesInterruptedBatchIsNotExecutable(t *testing.T) {
+	first := json.RawMessage(`{"type":"function_call","call_id":"a","name":"read","arguments":"{}"}`)
+	for _, tc := range []struct{ name, second string }{
+		{"duplicate ID", `{"type":"function_call","call_id":"a","name":"read","arguments":"{}"}`},
+		{"unfinished", `{"type":"function_call","call_id":"b","name":"read","status":"incomplete","arguments":"{}"}`},
+		{"malformed arguments", `{"type":"function_call","call_id":"b","name":"read","arguments":"{"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, err := ResponsesUnaryToGemini(&ResponsesObject{Status: "completed", Output: []json.RawMessage{first, json.RawMessage(tc.second)}}, "m", true)
+			if err == nil || r != nil {
+				t.Errorf("invalid tool batch reached client: %v", r)
+			}
+		})
+	}
+	incomplete := &ResponsesObject{Status: "incomplete", IncompleteDetails: &ResponsesIncompleteInfo{Reason: "max_output_tokens"}, Output: []json.RawMessage{first}}
+	r, _, err := ResponsesUnaryToGemini(incomplete, "m", true)
+	if err != nil || r.Candidates[0].FinishReason != "MAX_TOKENS" || len(r.Candidates[0].Content.Parts) != 0 {
+		t.Error("a truncated batch must report its stop reason, without scheduling tools")
+	}
+	const sse = `data: {"type":"response.output_text.delta","delta":"Reading"}
+
+data: {"type":"response.output_item.added","item":{"type":"function_call","name":"read"}}
+
+data: [DONE]
+`
+	_, err = StreamResponsesToGemini(strings.NewReader(sse), "m", true, func(chunk *GeminiResponse) error {
+		if chunk.Candidates[0].FinishReason == "STOP" {
+			t.Error("false STOP for interrupted batch")
+		}
+		return nil
+	})
+	if err == nil {
+		t.Error("missing terminal event after a call")
+	}
+	if _, err := CollectResponsesSSE(strings.NewReader(sse)); err == nil {
+		t.Error("unary collector turned a truncated call into success")
+	}
+}
+
+func TestResponsesOneDispatchPerTerminalBatch(t *testing.T) {
+	const terminal = `data: {"type":"response.completed","response":{"id":"resp","status":"completed","output":[{"type":"function_call","call_id":"a","name":"read","arguments":"{}"},{"type":"function_call","call_id":"b","name":"read","arguments":"{}"}]}}` + "\n\n"
+	var emitted []string
+	_, err := StreamResponsesToGemini(strings.NewReader(terminal+terminal), "m", true, func(chunk *GeminiResponse) error {
+		for _, p := range chunk.Candidates[0].Content.Parts {
+			if p.FunctionCall != nil {
+				emitted = append(emitted, p.FunctionCall.ID)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(emitted, ","); got != "a,b" {
+		t.Fatalf("dispatched IDs=%s, want a,b", got)
+	}
+}
+
+func TestResponsesNativeHandoffKeepsTheBatchAndIsolatesSignatures(t *testing.T) {
+	const native = "bmF0aXZlLXNpZ25hdHVyZQ=="
+	req := GeminiRequest{Contents: []GeminiContent{
+		{Role: "model", Parts: []GeminiPart{{ThoughtSignature: native, FunctionCall: &GeminiFunctionCall{ID: "native", Name: "read"}}}},
+		{Role: "user", Parts: []GeminiPart{{FunctionResponse: &GeminiFunctionResponse{ID: "native", Name: "read", Response: map[string]any{"output": "first"}}}}},
+		{Role: "user", Parts: []GeminiPart{{Text: "read the next pair"}}},
+	}}
+	cache := NewReplayCache(0, 0, 0)
+	r, _, err := ResponsesUnaryToGemini(&ResponsesObject{Status: "completed", Output: []json.RawMessage{
+		json.RawMessage(`{"type":"reasoning","encrypted_content":"private-prefix"}`),
+		json.RawMessage(`{"type":"function_call","call_id":"a","name":"read","arguments":"{}"}`),
+		json.RawMessage(`{"type":"function_call","call_id":"b","name":"read","arguments":"{}"}`),
+	}}, "m", true, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Contents = append(req.Contents, *r.Candidates[0].Content, GeminiContent{Role: "user", Parts: []GeminiPart{
+		{FunctionResponse: &GeminiFunctionResponse{ID: "b", Name: "read", Response: map[string]any{"error": "denied"}}},
+		{FunctionResponse: &GeminiFunctionResponse{ID: "a", Name: "read", Response: map[string]any{"output": "second"}}},
+	}})
+	before, _ := json.Marshal(req)
+	if strings.Contains(string(before), "private-prefix") || !strings.Contains(string(before), native) {
+		t.Fatal("provider signatures crossed into the native conversation")
+	}
+	for _, codex := range []bool{false, true} {
+		out, err := GeminiToResponses(&req, ResponsesOptions{TranslateOptions: TranslateOptions{ReplayCache: cache}, OfficialOpenAI: true, CodexBackend: codex, Subscription: !codex})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(out.Input)
+		var outputs []string
+		for _, it := range out.Input {
+			if v, ok := it.(ResponsesFunctionOutputItem); ok {
+				outputs = append(outputs, v.CallID+":"+v.Output)
+			}
+		}
+		if strings.Contains(string(b), native) || strings.Count(string(b), "private-prefix") != 1 || strings.Join(outputs, ",") != `native:first,a:second,b:{"error":"denied"}` {
+			t.Fatalf("codex=%v: unexpected mixed history %s", codex, b)
+		}
+	}
+	after, _ := json.Marshal(req)
+	if string(before) != string(after) {
+		t.Error("rewrote original Gemini signatures or results")
 	}
 }

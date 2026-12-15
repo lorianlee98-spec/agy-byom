@@ -1,3 +1,7 @@
+// [INPUT]: Local OAuth issuers, ChatGPT fixtures and Gemini calls.
+// [OUTPUT]: Wire-level subscription routing, cache and refresh tests.
+// [POS]: Exercises the gateway without contacting external accounts.
+// [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package server
 
 import (

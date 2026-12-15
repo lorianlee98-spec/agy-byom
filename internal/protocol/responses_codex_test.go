@@ -1,3 +1,7 @@
+// [INPUT]: Synthetic Gemini requests, Responses payloads and stream events.
+// [OUTPUT]: Codex wire, cache prefix and stream collection regression checks.
+// [POS]: Exercises the Codex dialect of the Responses translator.
+// [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package protocol
 
 import (

@@ -1,12 +1,15 @@
+// [INPUT]: Gemini turns, provider capabilities and cached Responses call prefixes.
+// [OUTPUT]: Responses wire types and GeminiToResponses request translation.
+// [POS]: Maps instruction placement, history and replay for Responses providers.
+// [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package protocol
 
 import (
-	"bufio"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -90,6 +93,7 @@ type ResponsesErrorInfo struct {
 }
 
 type ResponsesOutputItem struct {
+	Status           string                `json:"status,omitempty"`
 	Type             string                `json:"type"` // "message", "reasoning", "function_call"
 	ID               string                `json:"id,omitempty"`
 	Role             string                `json:"role,omitempty"`
@@ -125,6 +129,9 @@ type ResponsesOutputTokensDetail struct {
 }
 
 type ResponsesStreamEvent struct {
+	Item *struct {
+		Type string `json:"type"`
+	} `json:"item,omitempty"`
 	Type     string              `json:"type"`
 	Delta    string              `json:"delta,omitempty"`
 	Response *ResponsesObject    `json:"response,omitempty"`
@@ -273,17 +280,26 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 			out.ToolChoice = desiredToolChoice
 		}
 		if !opts.CodexBackend {
-			parallelFalse := false
-			out.ParallelToolCalls = &parallelFalse
+			parallel := opts.Subscription
+			out.ParallelToolCalls = &parallel
 		}
 	}
 
 	// 3. Conversation contents -> Responses input items
-	pendingCalls := map[string][]string{}
+	var pending []responseCallRef
 	originalCallIDs := map[string]string{}
 	callSeq := 0
 
-	for msgIdx, c := range req.Contents {
+	for msgIdx := 0; msgIdx < len(req.Contents); msgIdx++ {
+		c := req.Contents[msgIdx]
+		if hasToolResults(c) {
+			c.Parts = slices.Clip(c.Parts)
+			// Some clients split a batch across consecutive result messages.
+			for msgIdx+1 < len(req.Contents) && hasToolResults(req.Contents[msgIdx+1]) {
+				msgIdx++
+				c.Parts = append(c.Parts, req.Contents[msgIdx].Parts...)
+			}
+		}
 		role := normalizeRole(c.Role)
 		if opts.CodexBackend && role == "system" {
 			role = "developer"
@@ -292,7 +308,8 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 		var multiParts []ResponsesInputPart
 		var toolTextParts []string
 		var toolMultiParts []ResponsesInputPart
-		var toolOutputs []ResponsesFunctionOutputItem
+		var toolResults []GeminiFunctionResponse
+		var calls []responseCallRef
 		hasMedia := false
 		toolHasMedia := false
 		var appendPartTo func(GeminiPart, int, string, func(string), func(ResponsesInputPart))
@@ -385,7 +402,7 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 				if cid == "" {
 					cid = deterministicToolID(msgIdx, partIdx, callSeq, p.FunctionCall.Name)
 				}
-				pendingCalls[p.FunctionCall.Name] = append(pendingCalls[p.FunctionCall.Name], cid)
+				calls = append(calls, responseCallRef{id: cid, name: p.FunctionCall.Name})
 
 				replay, replayOK := decodeResponsesReplaySig(p.ThoughtSignature)
 				if !replayOK {
@@ -430,41 +447,33 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 				})
 
 			case p.FunctionResponse != nil:
-				cid := strings.TrimSpace(p.FunctionResponse.ID)
-				if cid == "" {
-					q := pendingCalls[p.FunctionResponse.Name]
-					if len(q) > 0 {
-						cid = q[0]
-						pendingCalls[p.FunctionResponse.Name] = q[1:]
-					} else {
-						callSeq++
-						cid = deterministicToolID(msgIdx, partIdx, callSeq, p.FunctionResponse.Name)
-					}
-				}
-				if orig, ok := originalCallIDs[cid]; ok {
-					cid = orig
-				}
-				toolOutputs = append(toolOutputs, ResponsesFunctionOutputItem{
-					Type:   "function_call_output",
-					CallID: cid,
-					Output: serializeToolResponse(p.FunctionResponse.Response),
-				})
-				for _, nested := range p.FunctionResponse.Parts {
-					addToolPart(nested)
-				}
+				r := *p.FunctionResponse
+				r.ID = strings.TrimSpace(r.ID)
+				toolResults = append(toolResults, r)
 
 			default:
 				addMainPart(p)
 			}
 		}
 
-		if len(toolOutputs) == 0 || role != "user" {
+		ordered, err := orderedResponsesResults(pending, toolResults)
+		if err != nil {
+			return nil, err
+		}
+		pending = calls
+		if len(ordered) == 0 || role != "user" {
 			flushBufferedMessage()
 		}
-		for _, to := range toolOutputs {
-			input = append(input, to)
+		for _, r := range ordered {
+			if orig, ok := originalCallIDs[r.ID]; ok {
+				r.ID = orig
+			}
+			input = append(input, ResponsesFunctionOutputItem{Type: "function_call_output", CallID: r.ID, Output: serializeToolResponse(r.Response)})
+			for _, nested := range r.Parts {
+				addToolPart(nested)
+			}
 		}
-		if len(toolOutputs) > 0 && role == "user" {
+		if len(ordered) > 0 && role == "user" {
 			toolTextParts = append(textParts, toolTextParts...)
 			toolMultiParts = append(multiParts, toolMultiParts...)
 			toolHasMedia = hasMedia || toolHasMedia
@@ -769,394 +778,4 @@ func decodeResponsesReplaySig(sig string) (*responsesReplaySig, bool) {
 		return nil, false
 	}
 	return &out, true
-}
-
-// ResponsesUnaryToGemini converts a completed Responses object to Gemini.
-// Optional trailing arguments: a *ReplayCache and/or a *ToolResponseContext.
-func ResponsesUnaryToGemini(resp *ResponsesObject, modelLabel string, officialOpenAI bool, extras ...any) (*GeminiResponse, UsageSnapshot, error) {
-	usage := extractResponsesUsage(resp)
-	parts, finish, err := extractResponsesCompletedParts(resp, officialOpenAI, true, extras...)
-	if err != nil {
-		return nil, usage, err
-	}
-	return &GeminiResponse{
-		ResponseID:   resp.ID,
-		ModelVersion: modelLabel,
-		Candidates: []GeminiCandidate{{
-			Index:        0,
-			FinishReason: finish,
-			Content:      &GeminiContent{Role: "model", Parts: parts},
-		}},
-		UsageMetadata: toGeminiUsage(usage),
-	}, usage, nil
-}
-
-// StreamResponsesToGemini reads a Responses SSE stream. Optional trailing
-// arguments mirror ResponsesUnaryToGemini.
-func StreamResponsesToGemini(src io.Reader, modelLabel string, officialOpenAI bool, emitChunk func(*GeminiResponse) error, extras ...any) (UsageSnapshot, error) {
-	var usage UsageSnapshot
-	var completed *ResponsesObject
-	var finishReason = "STOP"
-	sawTextDelta := false
-	sawValidEvent := false
-	var lastMalformed string
-
-	scanner := bufio.NewScanner(src)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
-			if payload == "[DONE]" {
-				break
-			}
-			continue
-		}
-
-		var ev ResponsesStreamEvent
-		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-			// Skip a malformed line, but remember it: if the entire stream
-			// carries no valid event we must fail instead of emitting STOP.
-			lastMalformed = payload
-			continue
-		}
-
-		// Only events we actually handle count as valid; unknown types
-		// (e.g. response.in_progress) alone must not mask an empty stream.
-		switch ev.Type {
-		case "response.created",
-			"response.output_text.delta", "response.refusal.delta",
-			"response.reasoning_summary_text.delta", "response.reasoning_text.delta",
-			"response.completed", "response.incomplete",
-			"response.failed", "error":
-			sawValidEvent = true
-		}
-
-		switch ev.Type {
-		case "response.created":
-			if ev.Response != nil && ev.Response.ID != "" {
-				usage.ResponseID = ev.Response.ID
-			}
-		case "response.output_text.delta", "response.refusal.delta":
-			if ev.Delta != "" {
-				sawTextDelta = true
-				if err := emitChunk(&GeminiResponse{
-					ResponseID:   usage.ResponseID,
-					ModelVersion: modelLabel,
-					Candidates: []GeminiCandidate{{
-						Index:   0,
-						Content: &GeminiContent{Role: "model", Parts: []GeminiPart{{Text: ev.Delta}}},
-					}},
-				}); err != nil {
-					return usage, err
-				}
-			}
-		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
-			if ev.Delta != "" {
-				if err := emitChunk(&GeminiResponse{
-					ResponseID:   usage.ResponseID,
-					ModelVersion: modelLabel,
-					Candidates: []GeminiCandidate{{
-						Index:   0,
-						Content: &GeminiContent{Role: "model", Parts: []GeminiPart{{Text: ev.Delta, Thought: true}}},
-					}},
-				}); err != nil {
-					return usage, err
-				}
-			}
-		case "response.completed", "response.incomplete":
-			if ev.Response != nil {
-				completed = ev.Response
-				usage = extractResponsesUsage(ev.Response)
-				toolParts, fr, err := extractResponsesCompletedParts(ev.Response, officialOpenAI, !sawTextDelta, extras...)
-				if err != nil {
-					return usage, err
-				}
-				finishReason = fr
-				if len(toolParts) > 0 {
-					if err := emitChunk(&GeminiResponse{
-						ResponseID:   usage.ResponseID,
-						ModelVersion: modelLabel,
-						Candidates: []GeminiCandidate{{
-							Index:   0,
-							Content: &GeminiContent{Role: "model", Parts: toolParts},
-						}},
-					}); err != nil {
-						return usage, err
-					}
-				}
-			}
-		case "response.failed", "error":
-			msg := "upstream responses stream error"
-			if ev.Response != nil && ev.Response.Error != nil && ev.Response.Error.Message != "" {
-				msg = ev.Response.Error.Message
-			} else if ev.Error != nil && ev.Error.Message != "" {
-				msg = ev.Error.Message
-			}
-			return usage, fmt.Errorf("%s", msg)
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return usage, err
-	}
-	if !sawValidEvent {
-		// The stream ended without a single valid event (empty body, only
-		// comments/keepalives, [DONE] alone, or only malformed JSON).
-		// Emitting a STOP here would report an empty truncated answer as a
-		// successful completion; fail so the proxy can record the failure
-		// and fall back, mirroring StreamOpenAIToGemini.
-		if lastMalformed != "" {
-			return usage, fmt.Errorf("upstream responses stream contained no valid events (last malformed payload: %s)", truncate(lastMalformed, 200))
-		}
-		return usage, fmt.Errorf("upstream responses stream ended without any valid events")
-	}
-	if completed == nil && usage.ResponseID == "" && usage.OutputTokens == 0 {
-		// Emit clean stop even if upstream closed right after [DONE]
-		finishReason = "STOP"
-	}
-
-	if err := emitChunk(&GeminiResponse{
-		ResponseID:   usage.ResponseID,
-		ModelVersion: modelLabel,
-		Candidates: []GeminiCandidate{{
-			Index:        0,
-			FinishReason: finishReason,
-			Content:      &GeminiContent{Role: "model", Parts: []GeminiPart{}},
-		}},
-		UsageMetadata: toGeminiUsage(usage),
-	}); err != nil {
-		return usage, err
-	}
-	return usage, nil
-}
-
-// CollectResponsesSSE drains the subscription stream for unary callers. It prefers
-// the response.completed/incomplete payload; when the stream only produced
-// text deltas it synthesizes a completed message from them.
-func CollectResponsesSSE(src io.Reader) (*ResponsesObject, error) {
-	var responseID, model string
-	var completed *ResponsesObject
-	var textBuf, refusalBuf strings.Builder
-	var usage *ResponsesUsage
-
-	scanner := bufio.NewScanner(src)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
-			if payload == "[DONE]" {
-				break
-			}
-			continue
-		}
-		var ev ResponsesStreamEvent
-		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-			continue
-		}
-		switch ev.Type {
-		case "response.created", "response.in_progress":
-			if ev.Response != nil {
-				if ev.Response.ID != "" {
-					responseID = ev.Response.ID
-				}
-				if ev.Response.Model != "" {
-					model = ev.Response.Model
-				}
-			}
-		case "response.output_text.delta":
-			textBuf.WriteString(ev.Delta)
-		case "response.refusal.delta":
-			refusalBuf.WriteString(ev.Delta)
-		case "response.completed", "response.incomplete":
-			if ev.Response != nil {
-				completed = ev.Response
-			}
-		case "response.failed", "error":
-			msg := "upstream Codex stream error"
-			if ev.Response != nil && ev.Response.Error != nil && ev.Response.Error.Message != "" {
-				msg = ev.Response.Error.Message
-			} else if ev.Error != nil && ev.Error.Message != "" {
-				msg = ev.Error.Message
-			}
-			return nil, fmt.Errorf("%s", msg)
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	if completed != nil {
-		return completed, nil
-	}
-	if textBuf.Len() == 0 && refusalBuf.Len() == 0 {
-		return nil, fmt.Errorf("upstream Codex stream ended without response.completed")
-	}
-	part := ResponsesOutputPart{Type: "output_text", Text: textBuf.String()}
-	if refusalBuf.Len() > 0 {
-		part = ResponsesOutputPart{Type: "refusal", Refusal: refusalBuf.String()}
-	}
-	itemRaw, err := json.Marshal(ResponsesOutputItem{
-		Type:    "message",
-		Role:    "assistant",
-		Content: []ResponsesOutputPart{part},
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &ResponsesObject{
-		ID:     responseID,
-		Model:  model,
-		Status: "completed",
-		Output: []json.RawMessage{itemRaw},
-		Usage:  usage,
-	}, nil
-}
-
-func extractResponsesUsage(resp *ResponsesObject) UsageSnapshot {
-	var u UsageSnapshot
-	if resp == nil {
-		return u
-	}
-	u.ResponseID = resp.ID
-	u.StopReason = resp.Status
-	if resp.Usage != nil {
-		u.InputTokens = max(0, resp.Usage.InputTokens)
-		u.OutputTokens = resp.Usage.OutputTokens
-		if details := resp.Usage.InputTokensDetails; details != nil {
-			// Reads and writes are disjoint. Bound each by the remaining input.
-			u.CacheReadTokens = min(max(0, details.CachedTokens), u.InputTokens)
-			u.InputTokens -= u.CacheReadTokens
-			u.CacheCreationToken = min(max(0, details.CacheWriteTokens), u.InputTokens)
-			u.InputTokens -= u.CacheCreationToken
-		}
-		if resp.Usage.OutputTokensDetails != nil {
-			u.ThoughtTokens = resp.Usage.OutputTokensDetails.ReasoningTokens
-		}
-	}
-	return u
-}
-
-func canReplayResponsesPrefix(prefix []json.RawMessage) bool {
-	for _, raw := range prefix {
-		var item ResponsesOutputItem
-		if err := json.Unmarshal(raw, &item); err != nil {
-			return false
-		}
-		if item.Type == "reasoning" && strings.TrimSpace(item.EncryptedContent) == "" {
-			return false
-		}
-	}
-	return true
-}
-
-// extractResponsesCompletedParts is the single funnel for all completed
-// Responses output (unary, streaming, and collected Codex streams). Optional
-// trailing arguments: a *ReplayCache and/or a *ToolResponseContext; tool
-// arguments are normalized BEFORE the replay cache stores them so replayed
-// history always matches the arguments delivered to the client.
-func extractResponsesCompletedParts(resp *ResponsesObject, officialOpenAI bool, includeText bool, extras ...any) ([]GeminiPart, string, error) {
-	cache := DefaultReplayCache
-	if c := replayCacheFromExtras(extras); c != nil {
-		cache = c
-	}
-	toolCtx := firstToolResponseContext(toolContextsFromExtras(extras))
-	if resp == nil {
-		return nil, "STOP", nil
-	}
-	finish := "STOP"
-	switch resp.Status {
-	case "completed", "":
-	case "incomplete":
-		reason := ""
-		if resp.IncompleteDetails != nil {
-			reason = resp.IncompleteDetails.Reason
-		}
-		switch reason {
-		case "max_output_tokens":
-			finish = "MAX_TOKENS"
-		case "content_filter":
-			finish = "SAFETY"
-		default:
-			return nil, "STOP", fmt.Errorf("responses incomplete: %s", reason)
-		}
-	case "failed":
-		msg := "responses request failed"
-		if resp.Error != nil && resp.Error.Message != "" {
-			msg = resp.Error.Message
-		}
-		return nil, "STOP", fmt.Errorf("%s", msg)
-	}
-
-	var parts []GeminiPart
-	var prefix []json.RawMessage
-
-	for _, raw := range resp.Output {
-		var item ResponsesOutputItem
-		if err := json.Unmarshal(raw, &item); err != nil {
-			continue
-		}
-		switch item.Type {
-		case "reasoning":
-			if includeText {
-				for _, s := range item.Summary {
-					if s.Text != "" {
-						parts = append(parts, GeminiPart{Text: s.Text, Thought: true})
-					}
-				}
-			}
-			if officialOpenAI || item.EncryptedContent != "" {
-				prefix = append(prefix, raw)
-			}
-		case "message":
-			if includeText {
-				for _, c := range item.Content {
-					if c.Text != "" {
-						parts = append(parts, GeminiPart{Text: c.Text})
-					} else if c.Refusal != "" {
-						parts = append(parts, GeminiPart{Text: c.Refusal})
-					}
-				}
-			}
-			prefix = append(prefix, raw)
-		case "function_call":
-			args := NormalizeOutgoingToolCall(item.Name, decodeToolArgs(item.Arguments), toolCtx)
-			callID := strings.TrimSpace(item.CallID)
-			if callID == "" {
-				callID = deterministicToolID(0, len(parts), len(parts), item.Name)
-			}
-			if officialOpenAI && len(prefix) > 0 && canReplayResponsesPrefix(prefix) {
-				callRaw := raw
-				if strings.TrimSpace(item.CallID) == "" {
-					var callMap map[string]any
-					if json.Unmarshal(raw, &callMap) == nil {
-						callMap["call_id"] = callID
-						if updated, err := json.Marshal(callMap); err == nil {
-							callRaw = updated
-						}
-					}
-				}
-				cache.storeResponses(callID, item.Name, args, callRaw, prefix)
-			}
-			sig := PlaceholderThoughtSignature
-			prefix = nil
-			parts = append(parts, GeminiPart{
-				ThoughtSignature: sig,
-				FunctionCall: &GeminiFunctionCall{
-					ID:   callID,
-					Name: item.Name,
-					Args: args,
-				},
-			})
-		}
-	}
-
-	return parts, finish, nil
 }

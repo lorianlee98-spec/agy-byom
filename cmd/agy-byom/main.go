@@ -1,3 +1,7 @@
+// [INPUT]: CLI arguments, configuration vault and gateway services.
+// [OUTPUT]: Command dispatch, HTTP serving and graceful shutdown.
+// [POS]: CLI entry point; owns the serving context and listener lifetime.
+// [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package main
 
 import (
@@ -152,22 +156,29 @@ Usage:
 }
 
 func cmdServe(args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runServe(ctx, args)
+}
+
+func runServe(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "Path to config.json vault")
-	portFlag := fs.Int("port", 0, "Override listen port on 127.0.0.1")
-	_ = fs.Parse(args)
+	portFlag := fs.Int("port", 0, "Override listen port for this process without modifying config.json")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	if *portFlag < 0 || (*portFlag > 0 && (*portFlag < 1024 || *portFlag > 65535)) {
+		return fmt.Errorf("apply --port %d: server.port must be between 1024 and 65535 (got %d)", *portFlag, *portFlag)
+	}
 
 	store, err := config.NewStore(*cfgPath)
 	if err != nil {
 		return err
-	}
-
-	cfg := store.Get()
-	if *portFlag > 0 {
-		cfg.Server.Port = *portFlag
-		if err := store.Save(cfg); err != nil {
-			return fmt.Errorf("apply --port %d: %w", *portFlag, err)
-		}
 	}
 
 	dataDir, err := config.DefaultDataDir()
@@ -178,6 +189,9 @@ func cmdServe(args []string) error {
 	syncInstalledPluginOnStartup()
 	tel := telemetry.NewStore(dataDir)
 	srv := server.New(store, tel)
+	if *portFlag > 0 {
+		srv.SetPortOverride(*portFlag)
+	}
 
 	addr := srv.ListenAddr()
 	tlsCfg, _, tlsErr := server.LoadDualTLSConfig(filepath.Dir(store.Path()))
@@ -191,17 +205,17 @@ func cmdServe(args []string) error {
 	}
 	dualLn := server.WrapDualListener(ln, tlsCfg)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	serveCtx, stop := context.WithCancel(ctx)
 	defer stop()
 
 	srv.SetShutdownFunc(stop)
 
 	// Bind the background update refresher to the signal context so the
 	// goroutine (and its ticker) stops cleanly on shutdown. The gateway
-	// auto-starts the refresher in New(); this call rebinds it to ctx.
-	srv.StartUpdateChecker(ctx)
+	// auto-starts the refresher in New(); this call rebinds it to serveCtx.
+	srv.StartUpdateChecker(serveCtx)
 
-	return serveUntilSignalled(ctx, httpServerFor(srv, addr, tlsCfg), dualLn, tel, addr, store.Path())
+	return serveUntilSignalled(serveCtx, httpServerFor(srv, addr, tlsCfg), dualLn, tel, addr, store.Path())
 }
 
 // flushTelemetry is the shutdown flush seam: tests replace it to observe that

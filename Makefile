@@ -4,7 +4,7 @@ DIST_DIR := dist
 # How the binary self-identifies in `doctor` build info: "source" for local
 # builds; the release workflow overrides it with BUILD_ORIGIN=release.
 BUILD_ORIGIN ?= source
-UPDATE_REPO ?= minhdevtry/agy-byom
+UPDATE_REPO ?= lorianlee98-spec/agy-byom
 LDFLAGS := -s -w -X agy-byom/internal/version.BuildOrigin=$(BUILD_ORIGIN) -X agy-byom/internal/version.DefaultUpdateRepo=$(UPDATE_REPO)
 
 .PHONY: all build test check clean cross install-local setup sync-plugin

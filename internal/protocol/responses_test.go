@@ -6,6 +6,7 @@ package protocol
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -616,6 +617,9 @@ func TestResponsesSameToolAcrossBatches(t *testing.T) {
 		{"separate messages", []GeminiContent{user(reply("b", "denied")), user(reply("a", "one"))}},
 		{"split result with user text", []GeminiContent{user(reply("b", "denied"), GeminiPart{Text: "preserve this"}), user(reply("", "one"))}},
 		{"reserve explicit IDs first", []GeminiContent{user(reply("", "denied"), reply("a", "one"))}},
+		{"interleaved results", []GeminiContent{user(reply("b", "denied")), user(GeminiPart{Text: "preserve this"}), user(reply("", "one"))}},
+		{"notice before results", []GeminiContent{user(GeminiPart{Text: "preserve this"}), model(reply("", "denied")), user(reply("a", "one"))}},
+		{"explicit ID after notice", []GeminiContent{user(reply("", "denied")), user(GeminiPart{Text: "preserve this"}), user(reply("a", "one"))}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := GeminiRequest{Contents: []GeminiContent{model(call("pending")), user(GeminiPart{Text: "new task"}), model(call("a"), call("b"))}}
@@ -632,6 +636,10 @@ func TestResponsesSameToolAcrossBatches(t *testing.T) {
 					pairs = append(pairs, "call:"+i.CallID)
 				case ResponsesFunctionOutputItem:
 					pairs = append(pairs, i.CallID+":"+i.Output)
+				case ResponsesInputMessage:
+					if i.Content == "preserve this" && (i.Role != "user" || len(pairs) != 4) {
+						t.Errorf("intervening text must follow both outputs as user text: %+v", out.Input)
+					}
 				}
 			}
 			if got := strings.Join(pairs, ","); got != "call:a,call:b,a:one,b:denied" {
@@ -647,6 +655,21 @@ func TestResponsesSameToolAcrossBatches(t *testing.T) {
 			}
 		})
 	}
+	t.Run("assistant reply ends batch", func(t *testing.T) {
+		image := GeminiPart{InlineData: &GeminiInlineData{MimeType: "image/png", Data: "AA=="}}
+		req := &GeminiRequest{Contents: []GeminiContent{model(call("a"), call("b")), user(image), model(GeminiPart{Text: "done"}), user(reply("", "unrelated"), reply("a", "late")), user(GeminiPart{Text: "next"})}}
+		out, err := GeminiToResponses(req, ResponsesOptions{TranslateOptions: TranslateOptions{Model: config.ModelConfig{Inputs: []string{"image"}}}})
+		want := []any{
+			ResponsesFunctionCallItem{Type: "function_call", CallID: "a", Name: "read", Arguments: `{"key":"a"}`},
+			ResponsesInputMessage{Role: "user", Content: []ResponsesInputPart{{Type: "input_image", ImageURL: "data:image/png;base64,AA==", Detail: "auto"}}},
+			ResponsesInputMessage{Role: "assistant", Content: "done"},
+			ResponsesFunctionOutputItem{Type: "function_call_output", CallID: "a", Output: "late"},
+			ResponsesInputMessage{Role: "user", Content: "next"},
+		}
+		if err != nil || !reflect.DeepEqual(out.Input, want) {
+			t.Fatalf("late result crossed assistant reply: %+v, err=%v", out, err)
+		}
+	})
 	req := &GeminiRequest{Contents: []GeminiContent{model(call("a"), call("b")), user(reply("", "two"), reply("", "one"))}}
 	if _, err := GeminiToResponses(req, ResponsesOptions{Subscription: true}); err == nil {
 		t.Error("two anonymous results for the same tool cannot safely be paired")

@@ -1,3 +1,7 @@
+// [INPUT]: Gemini turns, tool result boundaries, media estimates and model budgets.
+// [OUTPUT]: TrimGeminiContext returns retained turns or ErrContextBudgetExceeded.
+// [POS]: Fits complete turns to the selected provider's input budget.
+// [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package protocol
 
 import (
@@ -10,9 +14,8 @@ import (
 
 var ErrContextBudgetExceeded = errors.New("request exceeds model context window")
 
-// TrimGeminiContext drops older atomic turns via a shallow request copy when
-// the estimated request exceeds target's budget. Under-budget requests return req
-// unchanged with zero marshaling or allocation.
+// TrimGeminiContext keeps calls and their results together. Requests that fit
+// the budget retain their original contents and backing array.
 func TrimGeminiContext(req *GeminiRequest, model config.ModelConfig) (*GeminiRequest, bool, error) {
 	if req == nil {
 		return nil, false, errors.New("empty gemini request")
@@ -41,18 +44,8 @@ func TrimGeminiContext(req *GeminiRequest, model config.ModelConfig) (*GeminiReq
 	hardBudget := max(0, model.ContextWindow-hardReserve-margin)
 
 	type group struct {
-		start, end, tokens int
-		drop               bool
-	}
-	metrics := func(contents []GeminiContent) (chars, media int) {
-		for _, content := range contents {
-			for _, part := range content.Parts {
-				c, m := estimateGeminiPartMetrics(part, 0)
-				chars += c
-				media += m
-			}
-		}
-		return chars, media
+		resultOwner, chars, media int
+		drop                      bool
 	}
 	tokens := func(chars, media int) int {
 		if chars > 0 {
@@ -62,7 +55,11 @@ func TrimGeminiContext(req *GeminiRequest, model config.ModelConfig) (*GeminiReq
 	}
 	fixedChars, fixedMedia := 0, 0
 	if sys := req.EffectiveSystem(); sys != nil {
-		fixedChars, fixedMedia = metrics([]GeminiContent{*sys})
+		for _, part := range sys.Parts {
+			chars, media := estimateGeminiPartMetrics(part, 0)
+			fixedChars += chars
+			fixedMedia += media
+		}
 	}
 	if prompt := strings.TrimSpace(model.SystemPrompt); prompt != "" {
 		fixedChars += len(prompt)
@@ -73,51 +70,49 @@ func TrimGeminiContext(req *GeminiRequest, model config.ModelConfig) (*GeminiReq
 		}
 	}
 	total := tokens(fixedChars, fixedMedia)
-	groups := make([]group, 0, len(req.Contents))
-	for i := 0; i < len(req.Contents); {
-		start := i
-		content := req.Contents[i]
-		i++
-		hasCall := false
-		if normalizeRole(content.Role) == "assistant" {
-			for _, part := range content.Parts {
-				hasCall = hasCall || part.FunctionCall != nil
-			}
+	// Results share their call's budget and retention decision. An intervening
+	// user message still owns its own budget, even inside a tool batch.
+	groups := make([]group, len(req.Contents))
+	var batch, end, latest int
+	for i, content := range req.Contents {
+		latest = i
+		call, result := toolParts(content)
+		if call && normalizeRole(content.Role) == "assistant" {
+			batch, end = i, toolResultEnd(req.Contents, i+1)
+		} else if result && i < end {
+			latest = batch
 		}
-		if hasCall {
-			for i < len(req.Contents) {
-				r := normalizeRole(req.Contents[i].Role)
-				if r != "user" && r != "assistant" {
-					break
-				}
-				hasResponse := false
-				for _, part := range req.Contents[i].Parts {
-					hasResponse = hasResponse || part.FunctionResponse != nil
-				}
-				if !hasResponse {
-					break
-				}
-				i++
+		groups[i].resultOwner = latest
+		for _, part := range content.Parts {
+			owner := i
+			if part.FunctionResponse != nil {
+				owner = latest
 			}
+			chars, media := estimateGeminiPartMetrics(part, 0)
+			groups[owner].chars += chars
+			groups[owner].media += media
 		}
-		chars, media := metrics(req.Contents[start:i])
-		n := tokens(chars, media)
-		groups = append(groups, group{start: start, end: i, tokens: n})
-		total += n
+	}
+	for _, g := range groups {
+		total += tokens(g.chars, g.media)
 	}
 	if total <= trimBudget {
 		return req, false, nil
 	}
 	dropped := false
-	for i := 1; i+1 < len(groups) && total > trimBudget; i++ {
+	// Preserve the entire active turn, including notices between its results.
+	for i := 1; i < latest && total > trimBudget; i++ {
+		if groups[i].chars == 0 && groups[i].media == 0 {
+			continue
+		}
 		groups[i].drop = true
 		dropped = true
-		total -= groups[i].tokens
+		total -= tokens(groups[i].chars, groups[i].media)
 	}
-	if len(groups) > 1 && total > trimBudget {
+	if latest != 0 && total > trimBudget {
 		groups[0].drop = true
 		dropped = true
-		total -= groups[0].tokens
+		total -= tokens(groups[0].chars, groups[0].media)
 	}
 	if total > hardBudget {
 		return nil, false, ErrContextBudgetExceeded
@@ -126,9 +121,24 @@ func TrimGeminiContext(req *GeminiRequest, model config.ModelConfig) (*GeminiReq
 		return req, false, nil
 	}
 	contents := make([]GeminiContent, 0, len(req.Contents))
-	for _, g := range groups {
-		if !g.drop {
-			contents = append(contents, req.Contents[g.start:g.end]...)
+	for i, g := range groups {
+		content := req.Contents[i]
+		dropResult := groups[g.resultOwner].drop
+		if dropResult == g.drop {
+			if !g.drop {
+				contents = append(contents, content)
+			}
+			continue
+		}
+		// Only top-level siblings are independent. Nested parts belong to the result.
+		content.Parts = nil
+		for _, part := range req.Contents[i].Parts {
+			if (part.FunctionResponse != nil) != dropResult {
+				content.Parts = append(content.Parts, part)
+			}
+		}
+		if len(content.Parts) > 0 {
+			contents = append(contents, content)
 		}
 	}
 	clone := *req

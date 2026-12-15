@@ -1,16 +1,30 @@
-// [INPUT]: Gemini function results and the preceding call batch.
-// [OUTPUT]: Results aligned with call IDs, including uniquely resolvable anonymous results.
-// [POS]: Groups adjacent result messages for the Responses request translator.
+// [INPUT]: Gemini turns and the call IDs issued in one turn.
+// [OUTPUT]: The exclusive result boundary and results in call order.
+// [POS]: Shares the tool batch boundary between Responses translation and context trimming.
 // [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package protocol
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 type responseCallRef struct{ id, name string }
 
 // Tool results may finish out of order. Reserve explicit IDs first, then
 // match an anonymous response only if exactly one call can own it.
-func orderedResponsesResults(calls []responseCallRef, results []GeminiFunctionResponse) ([]GeminiFunctionResponse, error) {
+func orderedResponsesResults(calls []responseCallRef, batch []GeminiContent) ([]GeminiFunctionResponse, error) {
+	var results []GeminiFunctionResponse
+	for _, c := range batch {
+		for _, p := range c.Parts {
+			if p.Thought || p.FunctionResponse == nil {
+				continue
+			}
+			r := *p.FunctionResponse
+			r.ID = strings.TrimSpace(r.ID)
+			results = append(results, r)
+		}
+	}
 	if len(results) == 0 {
 		return nil, nil
 	}
@@ -41,25 +55,32 @@ func orderedResponsesResults(calls []responseCallRef, results []GeminiFunctionRe
 		}
 		slots[pos] = r
 	}
+	unclaimed := make(map[string]int)
+	for i, c := range calls {
+		if slots[i] != nil {
+			continue
+		}
+		if _, exists := unclaimed[c.name]; exists {
+			unclaimed[c.name] = -1
+		} else {
+			unclaimed[c.name] = i
+		}
+	}
 	for i := range results {
 		r := &results[i]
 		if r.ID != "" {
 			continue
 		}
-		match := -1
-		for j, c := range calls {
-			if slots[j] != nil || c.name != r.Name {
-				continue
-			}
-			if match >= 0 {
-				return nil, fmt.Errorf("ambiguous parallel tool results: missing call IDs")
-			}
-			match = j
+		match, ok := unclaimed[r.Name]
+		if !ok {
+			continue
 		}
-		if match >= 0 {
-			r.ID = calls[match].id
-			slots[match] = r
+		if match < 0 {
+			return nil, fmt.Errorf("ambiguous parallel tool results: missing call IDs")
 		}
+		r.ID = calls[match].id
+		slots[match] = r
+		delete(unclaimed, r.Name)
 	}
 	ordered := make([]GeminiFunctionResponse, 0, len(results))
 	for _, r := range slots {
@@ -71,15 +92,33 @@ func orderedResponsesResults(calls []responseCallRef, results []GeminiFunctionRe
 	return append(ordered, extra...), nil
 }
 
-func hasToolResults(c GeminiContent) bool {
-	hasResult := false
+func toolParts(c GeminiContent) (call, result bool) {
 	for _, p := range c.Parts {
 		if p.FunctionCall != nil {
-			return false
+			return true, false
 		}
 		if !p.Thought && p.FunctionResponse != nil {
-			hasResult = true
+			result = true
 		}
 	}
-	return hasResult
+	return false, result
+}
+
+// User messages can precede or separate results. Only the last result extends
+// the batch, so later user messages remain independent when trimming.
+func toolResultEnd(contents []GeminiContent, start int) int {
+	end := start
+	for i := start; i < len(contents); i++ {
+		c := contents[i]
+		hasCall, hasResult := toolParts(c)
+		if hasCall {
+			return end
+		}
+		if hasResult {
+			end = i + 1
+		} else if normalizeRole(c.Role) == "assistant" {
+			break
+		}
+	}
+	return end
 }

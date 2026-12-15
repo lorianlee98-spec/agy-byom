@@ -1,6 +1,6 @@
 // [INPUT]: Gemini turns, provider capabilities and cached Responses call prefixes.
 // [OUTPUT]: Responses wire types and GeminiToResponses request translation.
-// [POS]: Maps instruction placement, history and replay for Responses providers.
+// [POS]: Maps instructions, history, replay and agent handoff for Responses providers.
 // [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package protocol
 
@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -286,20 +285,12 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 	}
 
 	// 3. Conversation contents -> Responses input items
-	var pending []responseCallRef
 	originalCallIDs := map[string]string{}
 	callSeq := 0
+	resultEnd := 0
+	var handoff bool
 
-	for msgIdx := 0; msgIdx < len(req.Contents); msgIdx++ {
-		c := req.Contents[msgIdx]
-		if hasToolResults(c) {
-			c.Parts = slices.Clip(c.Parts)
-			// Some clients split a batch across consecutive result messages.
-			for msgIdx+1 < len(req.Contents) && hasToolResults(req.Contents[msgIdx+1]) {
-				msgIdx++
-				c.Parts = append(c.Parts, req.Contents[msgIdx].Parts...)
-			}
-		}
+	for msgIdx, c := range req.Contents {
 		role := normalizeRole(c.Role)
 		if opts.CodexBackend && role == "system" {
 			role = "developer"
@@ -308,8 +299,8 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 		var multiParts []ResponsesInputPart
 		var toolTextParts []string
 		var toolMultiParts []ResponsesInputPart
-		var toolResults []GeminiFunctionResponse
 		var calls []responseCallRef
+		hasResult := false
 		hasMedia := false
 		toolHasMedia := false
 		var appendPartTo func(GeminiPart, int, string, func(string), func(ResponsesInputPart))
@@ -340,8 +331,8 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 				addText(p.Text)
 			}
 		}
-		addMainPart := func(p GeminiPart) {
-			appendPartTo(p, 0, role, func(text string) {
+		addMainPart := func(p GeminiPart, depth int) {
+			appendPartTo(p, depth, role, func(text string) {
 				textParts = append(textParts, text)
 				multiParts = append(multiParts, ResponsesInputPart{Type: inputPartTypeForRole(role), Text: text})
 			}, func(part ResponsesInputPart) {
@@ -447,37 +438,42 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 				})
 
 			case p.FunctionResponse != nil:
-				r := *p.FunctionResponse
-				r.ID = strings.TrimSpace(r.ID)
-				toolResults = append(toolResults, r)
+				hasResult = true
+				for _, nested := range p.FunctionResponse.Parts {
+					if role == "user" {
+						addMainPart(nested, 1)
+					} else {
+						addToolPart(nested)
+					}
+				}
 
 			default:
-				addMainPart(p)
+				addMainPart(p, 0)
 			}
 		}
 
-		ordered, err := orderedResponsesResults(pending, toolResults)
-		if err != nil {
-			return nil, err
-		}
-		pending = calls
-		if len(ordered) == 0 || role != "user" {
-			flushBufferedMessage()
-		}
-		for _, r := range ordered {
-			if orig, ok := originalCallIDs[r.ID]; ok {
-				r.ID = orig
+		flushBufferedMessage()
+		// Emit a batch at its call turn. Late explicit replies outside that
+		// window keep their position, without inheriting the batch's IDs.
+		if len(calls) > 0 || (hasResult && msgIdx >= resultEnd) {
+			resultEnd = msgIdx + 1
+			if len(calls) > 0 {
+				resultEnd = toolResultEnd(req.Contents, resultEnd)
 			}
-			input = append(input, ResponsesFunctionOutputItem{Type: "function_call_output", CallID: r.ID, Output: serializeToolResponse(r.Response)})
-			for _, nested := range r.Parts {
-				addToolPart(nested)
+			ordered, err := orderedResponsesResults(calls, req.Contents[msgIdx:resultEnd])
+			if err != nil {
+				return nil, err
 			}
-		}
-		if len(ordered) > 0 && role == "user" {
-			toolTextParts = append(textParts, toolTextParts...)
-			toolMultiParts = append(multiParts, toolMultiParts...)
-			toolHasMedia = hasMedia || toolHasMedia
-			textParts, multiParts, hasMedia = nil, nil, false
+			if resultEnd == len(req.Contents) && opts.Subscription && len(out.Tools) > 0 &&
+				(out.ToolChoice == nil || out.ToolChoice == "auto") && gptGeneration.MatchString(out.Model) {
+				handoff = needsAgentHandoff(req, calls, ordered)
+			}
+			for _, r := range ordered {
+				if orig, ok := originalCallIDs[r.ID]; ok {
+					r.ID = orig
+				}
+				input = append(input, ResponsesFunctionOutputItem{Type: "function_call_output", CallID: r.ID, Output: serializeToolResponse(r.Response)})
+			}
 		}
 		flushMsg("user", toolTextParts, toolMultiParts, toolHasMedia)
 	}
@@ -499,6 +495,9 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 			{Type: "input_text", Text: developerPrefix},
 		}}
 		input = append([]any{prefix}, input...)
+	}
+	if _, endsInResult := input[len(input)-1].(ResponsesFunctionOutputItem); handoff && endsInResult {
+		input = append(input, ResponsesInputMessage{Role: "developer", Content: agentHandoff})
 	}
 	out.Input = input
 

@@ -1,7 +1,12 @@
+// [INPUT]: Gemini turns, model budgets and media fixtures.
+// [OUTPUT]: Checks retained turns, request identity and over-budget errors.
+// [POS]: Covers TrimGeminiContext before provider translation.
+// [PROTOCOL]: 变更时更新此头部，然后检查Agents.md
 package protocol
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -92,6 +97,52 @@ func TestTrimGeminiContextPreservesOpeningAndAtomicToolPairs(t *testing.T) {
 	}
 	if len(req.Contents) != 5 || !strings.HasPrefix(req.Contents[1].Parts[0].Text, "stale:") {
 		t.Fatal("trimming mutated input history")
+	}
+}
+
+func TestTrimGeminiContextKeepsNoticesWhenDroppingToolBatch(t *testing.T) {
+	opening := GeminiContent{Role: "user", Parts: []GeminiPart{{Text: "opening"}}}
+	notice := GeminiContent{Role: "user", Parts: []GeminiPart{{Text: "notice"}}}
+	sibling := GeminiContent{Role: "user", Parts: []GeminiPart{{Text: "preserve this"}}}
+	latest := GeminiContent{Role: "user", Parts: []GeminiPart{{Text: "latest"}}}
+	req := &GeminiRequest{Contents: []GeminiContent{
+		opening,
+		{Role: "model", Parts: []GeminiPart{
+			{FunctionCall: &GeminiFunctionCall{ID: "a", Name: "read"}},
+			{FunctionCall: &GeminiFunctionCall{ID: "b", Name: "read"}},
+		}},
+		{Role: "user", Parts: []GeminiPart{
+			{FunctionResponse: &GeminiFunctionResponse{ID: "b", Name: "read", Response: map[string]any{"output": strings.Repeat("x", 12000)}, Parts: []GeminiPart{{Text: "nested result"}}}},
+			sibling.Parts[0],
+		}},
+		notice,
+		{Role: "model", Parts: []GeminiPart{{FunctionResponse: &GeminiFunctionResponse{ID: "a", Name: "read"}}}},
+		latest,
+	}}
+
+	got, trimmed, err := TrimGeminiContext(req, config.ModelConfig{ContextWindow: 2000, DefaultMaxOut: 500})
+	if err != nil || !trimmed || !reflect.DeepEqual(got.Contents, []GeminiContent{opening, sibling, notice, latest}) {
+		t.Fatalf("want opening, sibling, notice and latest, got %+v, trimmed=%t, err=%v", got, trimmed, err)
+	}
+	if len(req.Contents[2].Parts) != 2 || req.Contents[2].Parts[0].FunctionResponse == nil {
+		t.Fatal("trimming changed the original mixed message")
+	}
+}
+
+func TestTrimKeepsSteerWhileLastBatchIsInFlight(t *testing.T) {
+	call := GeminiContent{Role: "model", Parts: []GeminiPart{{FunctionCall: &GeminiFunctionCall{ID: "job", Name: "send_message"}}}}
+	steer := GeminiContent{Role: "user", Parts: []GeminiPart{{Text: "<USER_REQUEST>Stop waiting. " + strings.Repeat("x", 760) + "</USER_REQUEST>"}}}
+	ack := GeminiContent{Role: "user", Parts: []GeminiPart{{FunctionResponse: &GeminiFunctionResponse{ID: "job", Name: "send_message", Response: map[string]any{"output": `Message sent to "worker".`}}}}}
+	for _, size := range []int{4580, 5000} {
+		req := &GeminiRequest{
+			SystemInstruction: &GeminiContent{Parts: []GeminiPart{{Text: "You are Antigravity.\n<messaging>Messages arrive at the start of each invocation.</messaging>"}}},
+			Tools:             []GeminiTool{{FunctionDeclarations: []GeminiFunctionDeclaration{{Name: "send_message"}}}},
+			Contents:          []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: strings.Repeat("a", size)}}}, call, steer, ack},
+		}
+		got, trimmed, err := TrimGeminiContext(req, config.ModelConfig{ContextWindow: 2000, DefaultMaxOut: 500})
+		if err != nil || !trimmed || !reflect.DeepEqual(got.Contents, []GeminiContent{call, steer, ack}) {
+			t.Fatalf("opening=%d: latest dispatch, steer and acknowledgement must survive together; trimmed=%t err=%v", size, trimmed, err)
+		}
 	}
 }
 
